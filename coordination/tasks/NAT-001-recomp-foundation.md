@@ -2,7 +2,7 @@
 
 - Lane: Claude A (`agent-a`)
 - State: ready
-- Base: `a6673da4cfe27900374e45e634e4f6033edf83c5`
+- Base: `db3710b8945ca0505e30234d21473483e7109966`
 - Branch: `native/NAT-001-recomp-foundation`
 - Reference: branch `reference/recomp-skeleton`, commit `509ab712248c6e015190dff87965b4e0bd23b8e5`
 
