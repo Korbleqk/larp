@@ -2,7 +2,7 @@
 
 - Lane: Claude B (`agent-b`)
 - State: ready
-- Base: `a6673da4cfe27900374e45e634e4f6033edf83c5`
+- Base: `db3710b8945ca0505e30234d21473483e7109966`
 - Branch: `native/NAT-002-performance-comparison`
 
 ## Objective

@@ -1,6 +1,8 @@
 # LarpCity (`larp`)
 
-[![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
+> **Native-PC performance fork (`Korbleqk/larp`).** This fork investigates disabled-by-default native execution paths and direct D3D12 render-pass vertical slices. Architecture, task ownership and integration rules live in [`coordination/README.md`](coordination/README.md); Claude Code agents must read [`CLAUDE.md`](CLAUDE.md). Native-fork planning and pull requests stay here rather than upstream.
+
+[![CI](https://github.com/Korbleqk/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/Korbleqk/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 

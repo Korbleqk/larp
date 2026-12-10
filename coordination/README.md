@@ -37,8 +37,9 @@ Upstream `larpcity/larp` remains the compatibility-layer reference. Native-fork 
 |---|---|---|---|---|
 | `NAT-001` | Claude A | Ready | Safe, disabled-by-default recompilation foundation | Native CPU/render entry points |
 | `NAT-002` | Claude B | Ready | Redacted, reproducible A/B comparison tooling | Performance acceptance |
+| `NAT-003` | Unassigned | Draft / blocked | Clean-room RAGE architecture atlas with evidence grading | Future native render-pass design |
 
-These tasks are independent. Neither may modify the other's owned files.
+`NAT-001` and `NAT-002` are independent and are the only currently executable agent tasks. Neither may modify the other's owned files. `NAT-003` is a research frame only: Kimi must assign an exact base and lane and change its issue to `status:ready` before any agent starts it.
 
 ## Merge gates
 
