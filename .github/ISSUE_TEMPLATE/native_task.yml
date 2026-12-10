@@ -1,0 +1,55 @@
+name: Native PC task
+description: Fork-local coordination for an assigned native-performance task
+title: "NAT-xxx: "
+labels: ["native-pc"]
+body:
+  - type: input
+    id: task
+    attributes:
+      label: Task ID and task-file path
+      placeholder: NAT-003 — coordination/tasks/NAT-003-....md
+    validations:
+      required: true
+  - type: dropdown
+    id: lane
+    attributes:
+      label: Implementation lane
+      options:
+        - agent-a
+        - agent-b
+        - integrator-only
+    validations:
+      required: true
+  - type: input
+    id: base
+    attributes:
+      label: Exact base commit
+    validations:
+      required: true
+  - type: textarea
+    id: objective
+    attributes:
+      label: Measurable objective
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies and owned interfaces
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance evidence
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Coordination
+      options:
+        - label: This is a fork-local task, not an upstream planning request.
+          required: true
+        - label: The task file defines file ownership and non-goals.
+          required: true
+        - label: No proprietary game files or logs are attached.
+          required: true
