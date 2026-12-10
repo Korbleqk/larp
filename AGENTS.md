@@ -2,6 +2,15 @@
 
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
+## 0. Native-fork operating mode (`Korbleqk/larp`)
+
+- Native-PC work is coordinated only in this fork through `coordination/` and fork issues. Do not open native-fork planning issues or pull requests in `larpcity/larp`.
+- Claude Code instances may implement only an assigned `NAT-xxx` task and must follow `CLAUDE.md` plus that task file. They must not choose architecture, broaden scope, or merge their own work.
+- Kimi is the integrator: assignment, interface arbitration, review, verification, merge and replanning. `main` receives reviewed pull requests only.
+- One focused pull request per task; stay inside the task's declared file ownership. Stop and request a task revision when a dependency or scope conflict appears.
+- Experimental native paths stay disabled by default and retain the original path as fallback until their acceptance evidence is approved.
+- All upstream safety invariants below still apply. References to upstream backlogs and PR catalogs concern contributions intended for upstream, not fork-local `NAT-xxx` issues.
+
 ## 1. Hard Invariants (Never Violate)
 - **PR #376 PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
 - **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`.
