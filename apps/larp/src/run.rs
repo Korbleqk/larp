@@ -297,6 +297,19 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Title functions replaced (`LARP_RECOMP=1`, off by default), before the title runs.
+    let title_image = larp_recomp::Image {
+        blake3: &hash,
+        base: image.base(),
+        size: image.info().size_of_image as usize,
+    };
+    // SAFETY: the mapped title image, whose hash this is; no title thread runs yet.
+    match unsafe { larp_recomp::apply(title_image) } {
+        Ok(larp_recomp::Applied::Off) => {}
+        Ok(larp_recomp::Applied::Installed(n)) => println!("recomp         {n} title functions replaced"),
+        Err(refused) if refused.title_unchanged() => println!("recomp         not used: {refused}"),
+        Err(failed) => return Err(failed).context("LARP_RECOMP: the title's code is partly replaced, so it is not started"),
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
