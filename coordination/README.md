@@ -9,7 +9,7 @@ Build measurable native-PC execution paths without runtime translation, while pr
 - **Kimi / integrator:** architecture, task creation, assignment, interface arbitration, diff review, verification, merge, release and replanning.
 - **Claude A / native runtime:** recompilation infrastructure, native resources, command recording and synchronization.
 - **Claude B / measurement and shaders:** reproducible A/B tooling, correctness evidence, native HLSL interfaces and shader work.
-- **Human developers:** run assigned Claude Code sessions, provide hardware captures, and arbitrate repository access or product decisions.
+- **Human developers:** provide hardware captures and arbitrate repository access or product decisions. Kimi launches, resumes and supervises the Claude Code sessions; developers do not relay prompts, pull requests or review results.
 
 Agents do not assign work to themselves and do not merge their own pull requests.
 
@@ -35,11 +35,13 @@ Upstream `larpcity/larp` remains the compatibility-layer reference. Native-fork 
 
 | Task | Lane | State | Deliverable | Blocks |
 |---|---|---|---|---|
-| `NAT-001` | Claude A | Ready | Safe, disabled-by-default recompilation foundation | Native CPU/render entry points |
-| `NAT-002` | Claude B | Ready | Redacted, reproducible A/B comparison tooling | Performance acceptance |
-| `NAT-003` | Unassigned | Draft / blocked | Clean-room RAGE architecture atlas with evidence grading | Future native render-pass design |
+| `NAT-001` | Claude A | Merged (PR #7) | Safe, disabled-by-default recompilation foundation | Native CPU/render entry points |
+| `NAT-002` | Claude B | Merged (PR #6) | Redacted, reproducible A/B comparison tooling | Performance acceptance |
+| `NAT-003` | Claude A | Ready after issue activation | Clean-room RAGE architecture atlas with evidence grading | `NAT-004` native render-pass design |
+| `NAT-004` | Unassigned | Blocked | First bounded native render-pass implementation; contract follows the accepted atlas | First native A/B result |
+| `NAT-005` | Claude B | Ready after issue activation | Cross-vendor GPU/driver identity without adapter guessing | Comparable non-NVIDIA evidence |
 
-`NAT-001` and `NAT-002` are independent and are the only currently executable agent tasks. Neither may modify the other's owned files. `NAT-003` is a research frame only: Kimi must assign an exact base and lane and change its issue to `status:ready` before any agent starts it.
+`NAT-003` and `NAT-005` are independent and become executable only after Kimi supplies their exact integrated bases in issues #5 and #8 and marks them ready. `NAT-004` remains blocked until the atlas identifies a bounded vertical slice and Kimi writes its implementation contract. No lane may modify another lane's owned files.
 
 ## Merge gates
 
