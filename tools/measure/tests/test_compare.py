@@ -464,27 +464,81 @@ class CompareTests(unittest.TestCase):
         self.assertNotIn("Declared experiment variables", markdown)
         self.assertNotIn("run-to-run variation", markdown)
         self.assert_inconclusive(*self.recomp_pair(), conflicting=("env.LARP_RECOMP",))
-        # Declaring one variable excuses no other, nor a name that only looks like it.
+        # Declaring one variable excuses no other.
         baseline, candidate = self.recomp_pair()
         baseline["env"]["LARP_REFLEX"], candidate["env"]["LARP_REFLEX"] = "on", "off"
         candidate["env"]["LARP_HDR"] = "1"
         self.assert_inconclusive(
             baseline, candidate, vary=("LARP_RECOMP",), missing=("env.LARP_HDR",), conflicting=("env.LARP_REFLEX",))
-        self.assert_inconclusive(
-            *self.recomp_pair(), vary=("LARP_RECOM",),
-            missing=("env.LARP_RECOM",), conflicting=("env.LARP_RECOMP",))
 
-    def test_several_declared_variables(self):
-        baseline, candidate = self.recomp_pair()
-        baseline["env"]["LARP_B"], candidate["env"]["LARP_B"] = 1, 2
-        # Repeats and the order of the options change nothing.
-        for vary in (("LARP_RECOMP", "LARP_B"), ("LARP_B", "LARP_RECOMP", "LARP_B")):
-            code, result, _ = self.run_case(baseline, candidate, vary=vary)
+    def allow(self, *names):
+        """Let --vary-env take more names than the reviewed ones, to test the rules about several."""
+        return mock.patch.object(compare, "VARY_ENV_ALLOWED", names)
+
+    def test_only_recomp_is_reviewed(self):
+        self.assertEqual(compare.VARY_ENV_ALLOWED, ("LARP_RECOMP",))
+
+    def test_repeating_a_declared_variable_changes_nothing(self):
+        outputs = set()
+        for vary in (("LARP_RECOMP",), ("LARP_RECOMP", "LARP_RECOMP")):
+            code, _, markdown = self.run_case(*self.recomp_pair(), vary=vary)
             self.assertEqual(code, 0)
-            self.assertEqual(result["varied_env"], [
-                {"name": "LARP_B", "baseline": 1, "candidate": 2},
-                {"name": "LARP_RECOMP", "baseline": "0", "candidate": "1"},
-            ])
+            outputs.add((self.json_text, markdown))
+        self.assertEqual(len(outputs), 1)
+
+    def test_several_changed_variables_are_confounded(self):
+        baseline, candidate = self.recomp_pair(**{"metrics.fps": 500.0})
+        baseline["env"]["LARP_B"], candidate["env"]["LARP_B"] = 1, 2
+        with self.allow("LARP_RECOMP", "LARP_B"):
+            for vary in (("LARP_RECOMP", "LARP_B"), ("LARP_B", "LARP_RECOMP", "LARP_B")):
+                result = self.assert_inconclusive(
+                    baseline, candidate, vary=vary, conflicting=("env.LARP_B", "env.LARP_RECOMP"))
+                self.assertEqual(
+                    result["comparability"]["conflicting"][0]["reason"], "changes together with env.LARP_RECOMP")
+                # What was declared is still on record.
+                self.assertEqual(result["varied_env"], [
+                    {"name": "LARP_B", "baseline": 1, "candidate": 2},
+                    {"name": "LARP_RECOMP", "baseline": "0", "candidate": "1"},
+                ])
+
+    def test_several_declared_variables_of_which_one_changed(self):
+        baseline, candidate = self.recomp_pair()
+        baseline["env"]["LARP_B"] = candidate["env"]["LARP_B"] = "x"
+        with self.allow("LARP_RECOMP", "LARP_B"):
+            code, result, markdown = self.run_case(baseline, candidate, vary=("LARP_RECOMP", "LARP_B"))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(result["varied_env"]), 2)
+        self.assertIn("env.LARP_B is declared as varied, but is the same in both reports", markdown)
+
+    def test_changed_variable_and_build_are_confounded(self):
+        pair = self.recomp_pair(**{"identity.larp_sha256": SHA["larp_b"], "metrics.fps": 500.0})
+        result = self.assert_inconclusive(
+            *pair, vary=("LARP_RECOMP",), conflicting=("identity.larp_sha256", "env.LARP_RECOMP"))
+        self.assertEqual(
+            [item["reason"] for item in result["comparability"]["conflicting"]],
+            ["changes together with env.LARP_RECOMP", "changes together with identity.larp_sha256"])
+        pair[0]["env"]["LARP_B"], pair[1]["env"]["LARP_B"] = "x", "y"
+        with self.allow("LARP_RECOMP", "LARP_B"):
+            self.assert_inconclusive(
+                *pair, vary=("LARP_RECOMP", "LARP_B"),
+                conflicting=("identity.larp_sha256", "env.LARP_B", "env.LARP_RECOMP"))
+
+    def test_two_builds_without_a_changed_variable_are_comparable(self):
+        pair = self.recomp_pair(right="0", **{"identity.larp_sha256": SHA["larp_b"], "metrics.fps": 60.0})
+        for vary in ((), ("LARP_RECOMP",)):
+            with self.subTest(vary=vary):
+                code, result, markdown = self.run_case(*pair, vary=vary)
+                self.assertEqual(code, 0)
+                self.assertEqual(result["metrics"]["fps"]["change"], "improved")
+                self.assertNotIn("run-to-run variation", markdown)
+
+    def test_the_same_build_with_the_same_values_is_comparable(self):
+        for value in ("0", "1"):
+            for vary in ((), ("LARP_RECOMP",)):
+                with self.subTest(value=value, vary=vary):
+                    code, _, markdown = self.run_case(*self.recomp_pair(value, value), vary=vary)
+                    self.assertEqual(code, 0)
+                    self.assertIn("run-to-run variation", markdown)
 
     def test_missing_or_blank_declared_value_is_inconclusive(self):
         field = "env.LARP_RECOMP"
@@ -514,11 +568,6 @@ class CompareTests(unittest.TestCase):
         self.assertIn("env.LARP_RECOMP is declared as varied, but is the same in both reports", markdown)
         self.assertIn("run-to-run variation", markdown)
 
-    def test_declared_variable_and_build_both_changed_is_noted(self):
-        pair = self.recomp_pair(**{"identity.larp_sha256": SHA["larp_b"]})
-        code, _, markdown = self.run_case(*pair, vary=("LARP_RECOMP",))
-        self.assertEqual(code, 0)
-        self.assertIn("the larp build and a declared variable both differ", markdown)
 
     def test_declaring_a_variable_relaxes_no_other_check(self):
         for field in ("identity.settings_sha256", "identity.options_sha256", "identity.save_sha256",
@@ -552,13 +601,28 @@ class CompareTests(unittest.TestCase):
                     self.assertIn(f"{name.upper()} must be the same in both runs", printed)
                     self.assertFalse((self.dir / "ab.comparison.json").exists())
 
-    def test_bad_declared_names_are_a_tool_error(self):
-        for name in ("", " ", "LARP_RECOMP=1", "LARP_RECOMP,LARP_B", " LARP_UPSCALER", "1X", r"C:\Users\alice"):
-            with self.subTest(name=name):
-                code, printed = self.main("a", "b", self.dir / "ab", f"--vary-env={name}")
-                self.assertEqual(code, 3)
-                self.assertNotIn("alice", printed)
-        self.assertEqual(self.main("a", "b", self.dir / "ab", "--vary-env")[0], 3)
+    def test_unreviewed_variables_cannot_be_declared(self):
+        path = self.dir / "a.report.json"
+        path.write_text(json.dumps(make_report()), encoding="utf-8")
+        for name in (
+            # They change what is rendered, or how it is paced.
+            "LARP_UPSCALER_SCALE", "LARP_RESOLUTION", "LARP_SHARPENING", "LARP_FRAME_GENERATOR", "LARP_FG_BACKEND",
+            "LARP_DLSS_PRESET", "LARP_DLSS_PATH", "LARP_TEXTURE_DETAIL", "LARP_HDR", "LARP_FRAME_RATE", "LARP_REFLEX",
+            # Nothing is known about them.
+            "LARP_B", "PATH", "my_password", "LARP_RECOMP_X", "LARP_RECOM", "larp_recomp", "LARP_*",
+            # Not names.
+            "", " ", "LARP_RECOMP=1", "LARP_RECOMP,LARP_B", " LARP_RECOMP", "1X", r"C:\Users\alice",
+        ):
+            for names in ((name,), ("LARP_RECOMP", name)):
+                with self.subTest(names=names):
+                    options = [f"--vary-env={item}" for item in names]
+                    code, printed = self.main(path, path, self.dir / "ab", *options)
+                    self.assertEqual(code, 3)
+                    self.assertIn("not a reviewed experiment variable (only LARP_RECOMP is)", printed)
+                    self.assertNotIn("alice", printed)
+                    self.assertFalse((self.dir / "ab.comparison.json").exists())
+                    self.assertFalse((self.dir / "ab.comparison.md").exists())
+        self.assertEqual(self.main(path, path, self.dir / "ab", "--vary-env")[0], 3)
 
     def test_declared_variables_are_recorded_with_invalid_evidence(self):
         result = self.assert_invalid("", self.recomp_pair()[1], "report_empty", vary=("LARP_RECOMP",))
@@ -575,9 +639,10 @@ class CompareTests(unittest.TestCase):
     def test_secret_declared_variables_never_show_their_value(self):
         for name in ("LARP_API_KEY", "LARP_TOKEN", "my_password"):
             with self.subTest(name=name):
-                baseline, candidate = make_report(), make_candidate()
+                baseline, candidate = make_report(), make_candidate(**{"identity.larp_sha256": SHA["larp_a"]})
                 baseline["env"][name], candidate["env"][name] = "opensesame now", 90210
-                code, result, _ = self.run_case(baseline, candidate, vary=(name,))
+                with self.allow(name):
+                    code, result, _ = self.run_case(baseline, candidate, vary=(name,))
                 self.assertEqual(code, 0)
                 self.assertEqual(result["varied_env"], [{"name": name, "baseline": "<TOKEN>", "candidate": "<TOKEN>"}])
                 for leak in ("opensesame", "now\"", "90210"):
@@ -587,10 +652,12 @@ class CompareTests(unittest.TestCase):
         outputs = set()
         for vary in (("LARP_RECOMP", "LARP_B"), ("LARP_B", "LARP_RECOMP")):
             baseline, candidate = self.recomp_pair()
-            baseline["env"]["LARP_B"], candidate["env"]["LARP_B"] = "x", "y"
+            baseline["env"]["LARP_B"] = candidate["env"]["LARP_B"] = "x"
             for report in (baseline, candidate):
                 report["env"] = dict(reversed(report["env"].items())) if vary[0] == "LARP_B" else report["env"]
-            _, result, markdown = self.run_case(baseline, candidate, vary=vary)
+            with self.allow("LARP_RECOMP", "LARP_B"):
+                code, result, markdown = self.run_case(baseline, candidate, vary=vary)
+            self.assertEqual(code, 0)
             # The report files differ in the order of their keys, so in their own hashes.
             for item in result["inputs"].values():
                 markdown = markdown.replace(item.pop("report_sha256")[:12], "")
@@ -613,7 +680,7 @@ class CompareTests(unittest.TestCase):
             "metrics.frames_over_250ms": 1, "metrics.process_vram_mb": 3255.0, "metrics.busy_threads": None,
         })
         inconclusive = make_candidate(**fixed, **{
-            "tag": "cand-2", "identity.larp_sha256": SHA["larp_a"], "scene_id": "desert",
+            "tag": "cand-2", "identity.larp_sha256": SHA["larp_b"], "scene_id": "desert",
             "identity.save_sha256": None,
             "env": self.env(LARP_RECOMP="1", LARP_UPSCALER="fsr", LARP_FRAME_GENERATION="2x", LARP_HDR="1"),
         })

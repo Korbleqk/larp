@@ -14,8 +14,8 @@ It writes `<stem>.comparison.json` (the result) and `<stem>.comparison.md` (a su
 |---|---|---|
 | 0 | `comparable` | Both runs passed and are comparable: the metrics were compared. It does not say the candidate is better. |
 | 1 | `invalid` | Invalid evidence: a report is missing, empty, malformed, breaks the schema or contradicts itself, or a run's status is `fail`. |
-| 2 | `inconclusive` | A run's status is `inconclusive`, fields are missing or conflict, or no metric is in both reports. |
-| 3 | none | Tool error: bad arguments (a forbidden `--vary-env` too), or the output could not be written. Ignore any output left from an earlier run. |
+| 2 | `inconclusive` | A run's status is `inconclusive`, fields are missing or conflict, more than one thing changed, or no metric is in both reports. |
+| 3 | none | Tool error: bad arguments (a `--vary-env` name that is not allowed too), or the output could not be written. Ignore any output left from an earlier run. |
 
 Invalid evidence outweighs inconclusive. Only exit code 0 comes with metrics.
 
@@ -49,17 +49,28 @@ To compare two larp builds instead, leave `--vary-env` out and keep the whole en
 
 ## Declaring what the experiment varies
 
-`--vary-env NAME` declares an environment variable that the experiment changes on purpose. Repeat it for more. The
-name and both values, redacted, are written as `varied_env` in the JSON and under *Declared experiment variables* in
-the Markdown.
+`--vary-env NAME` declares an environment variable that the experiment changes on purpose. The name and both values,
+redacted, are written as `varied_env` in the JSON and under *Declared experiment variables* in the Markdown.
 
+- The only name allowed is `LARP_RECOMP`. Any other is a usage error (exit code 3), above all the variables that change
+  what is rendered: `LARP_UPSCALER`, `LARP_UPSCALER_SCALE`, `LARP_FRAME_GENERATION`, `LARP_RESOLUTION` and the like. A
+  new experiment variable needs a reviewed change of `VARY_ENV_ALLOWED` in `compare.py`.
 - Both reports must record a value that is not blank. Unset is never read as off: set `LARP_RECOMP=0` for the baseline.
 - It allows that one difference and nothing else. A difference that is not declared is still inconclusive, and the
   `settings.ini` and `options.ini` hashes must still match.
-- `LARP_UPSCALER` and `LARP_FRAME_GENERATION` cannot be declared: that is a usage error (exit code 3).
-- Declare only what the experiment is about. Changing more than one thing (two variables, or a variable and the larp
-  build) leaves no way to tell which one moved a metric. Other variables that change what is rendered, such as
-  `LARP_UPSCALER_SCALE` or `LARP_RESOLUTION`, are not refused, but the result is then not an equivalent comparison.
+
+## One change at a time
+
+A delta can only be put down to a change that was the only one. These are comparable:
+
+| larp build | Declared variable | Compares |
+|---|---|---|
+| same | differs | The variable. |
+| differs | same in both, or not declared | The two builds. |
+| same | same in both, or not declared | Nothing: run-to-run variation. |
+
+When a declared variable differs and the larp build does too, or more than one declared variable differs, the result is
+inconclusive and no metrics are compared.
 
 ## What must match
 
@@ -72,7 +83,7 @@ the Markdown.
 | `env` | The same variables with the same values, except those declared with `--vary-env`. |
 | `env.LARP_UPSCALER` | Also recorded in both. Unset, larp takes whichever upscaler is ready, which the report does not say. |
 | `env.LARP_FRAME_GENERATION` | Recorded as `off` (or `0`) in both. Frame generation on both sides is still not a native-rendering comparison. |
-| `identity.larp_sha256` | In both reports. It may differ: the larp build may be what is being compared. |
+| `identity.larp_sha256` | In both reports. It may differ, unless a declared variable does: see above. |
 | `identity.presentmon_version`, `presentmon_sha256` | Equal when both reports have them; an absence is only noted. |
 
 Anything missing or in conflict is listed, and makes the result inconclusive. `host.python` is ignored: it is the
@@ -157,7 +168,7 @@ the delta: it is not a significance test, and not proof that a build is faster.
 
 - status: **inconclusive**
 - baseline: base-1 (report aaaaaaaaaaaa, larp 111111111111, run pass)
-- candidate: cand-2 (report cccccccccccc, larp 111111111111, run pass)
+- candidate: cand-2 (report cccccccccccc, larp 222222222222, run pass)
 
 ## Declared experiment variables
 
@@ -177,6 +188,8 @@ the delta: it is not a significance test, and not proof that a build is faster.
 - scene_id: town -> desert
 - env.LARP_FRAME_GENERATION: frame generation is not off in candidate
 - env.LARP_UPSCALER: different
+- identity.larp_sha256: changes together with env.LARP_RECOMP
+- env.LARP_RECOMP: changes together with identity.larp_sha256
 
 ## Notes
 

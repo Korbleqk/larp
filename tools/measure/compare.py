@@ -59,6 +59,8 @@ FRAME_GENERATION_ENV = "LARP_FRAME_GENERATION"
 FRAME_GENERATION_OFF = ("off", "0")
 # Never an experiment variable: these decide whether the runs render the same frames at all.
 FIXED_ENV = (UPSCALER_ENV, FRAME_GENERATION_ENV)
+# All that --vary-env accepts. Adding a name needs a review that it changes nothing about what is rendered.
+VARY_ENV_ALLOWED = ("LARP_RECOMP",)
 # How far apart two captures of the same window may be; analyze.py allows the same shortfall.
 SECONDS_TOLERANCE = 2.0
 
@@ -308,7 +310,7 @@ def check_comparability(baseline: dict, candidate: dict, vary_env: tuple[str, ..
     # Environment values stay in the reports, except the declared ones: only the names are listed.
     envs = [report["env"] for report in pair]
     explicit = {*FIXED_ENV, *vary_env}
-    varied = False
+    varied: list[str] = []
     for key in sorted(set(envs[0]) | set(envs[1]) | explicit):
         field = f"env.{clean(key)}"
         if key in explicit:
@@ -334,16 +336,21 @@ def check_comparability(baseline: dict, candidate: dict, vary_env: tuple[str, ..
             if key in vary_env:
                 notes.append(f"{field} is declared as varied, but is the same in both reports")
         elif key in vary_env:
-            varied = True
+            varied.append(field)
         else:
             conflicting.append({"field": field})
 
+    # One thing may change. With two, no delta can be put down to either.
     builds = [_get(report, BUILD_FIELD) for report in pair]
-    if None not in builds:
-        if builds[0] != builds[1] and varied:
-            notes.append("the larp build and a declared variable both differ: the deltas cannot be put down to either")
-        elif builds[0] == builds[1] and not (varied or missing or conflicting):
-            notes.append("both reports measure the same larp build: any difference is run-to-run variation")
+    changed = list(varied)
+    if None not in builds and builds[0] != builds[1]:
+        changed.insert(0, BUILD_FIELD)
+    if len(changed) > 1:
+        for field in changed:
+            others = " and ".join(other for other in changed if other != field)
+            conflicting.append({"field": field, "reason": f"changes together with {others}"})
+    if not (changed or missing or conflicting):
+        notes.append("both reports measure the same larp build: any difference is run-to-run variation")
     csv_hash = baseline["source"]["csv_sha256"]
     if csv_hash is not None and csv_hash == candidate["source"]["csv_sha256"]:
         notes.append("both reports come from the same capture file")
@@ -567,11 +574,11 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _vary_env_name(text: str) -> str:
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", text):
-        raise argparse.ArgumentTypeError("expected the name of one environment variable")
     # Windows does not tell the case of these names apart.
     if text.upper() in FIXED_ENV:
         raise argparse.ArgumentTypeError(f"{text.upper()} must be the same in both runs")
+    if text not in VARY_ENV_ALLOWED:
+        raise argparse.ArgumentTypeError(f"not a reviewed experiment variable (only {', '.join(VARY_ENV_ALLOWED)} is)")
     return text
 
 
@@ -589,7 +596,8 @@ def _run(argv: list[str]) -> int:
     parser.add_argument("output_stem", help="output path without its suffix")
     parser.add_argument(
         "--vary-env", metavar="NAME", action="append", default=[], type=_vary_env_name,
-        help="an environment variable the experiment changes on purpose, set in both runs (repeatable)",
+        help="a reviewed environment variable the experiment changes on purpose, set in both runs (repeatable); "
+             f"one of: {', '.join(VARY_ENV_ALLOWED)}",
     )
     args = parser.parse_args(argv)
     vary_env = tuple(sorted(set(args.vary_env)))
