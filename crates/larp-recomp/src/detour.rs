@@ -121,9 +121,28 @@ fn relays(base: usize, targets: &[Target]) -> Result<usize, Reject> {
     Ok(page)
 }
 
+/// Checks that no jump would be written over any byte of another: each is
+/// checked against the title's bytes alone, so nothing later would notice.
+fn check_apart(targets: &[Target]) -> Result<(), Reject> {
+    for (i, first) in targets.iter().enumerate() {
+        for second in &targets[i + 1..] {
+            if first.rva.abs_diff(second.rva) < JUMP_LEN {
+                return Err(Reject::Overlap {
+                    first: first.name,
+                    first_rva: first.rva,
+                    second: second.name,
+                    second_rva: second.rva,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks every function, then makes the relays and works out the jumps.
 /// Writes no title byte.
 fn plan(image: Image<'_>, targets: &[Target]) -> Result<Vec<Detour>, Reject> {
+    check_apart(targets)?;
     let at = targets.iter().map(|target| verify(image, target)).collect::<Result<Vec<_>, _>>()?;
     let page = relays(image.base, targets)?;
     let detour = |(i, target): (usize, &Target)| -> Result<Detour, Reject> {
@@ -393,6 +412,70 @@ mod tests {
         assert!(refused.title_unchanged());
         assert_eq!(image.bytes(0, SIZE), before);
         assert_eq!(call(&image, A), 0);
+    }
+
+    /// `A` and the bytes `distance` into it, which are there as well.
+    fn close(distance: usize) -> [Target; 2] {
+        let signature = &FUNCTION[distance..];
+        [target("a", A), Target { signature, ..target("close", A + distance) }]
+    }
+
+    #[test]
+    fn jumps_that_overlap_are_refused_in_either_order() {
+        for distance in 0..JUMP_LEN {
+            let [a, near] = close(distance);
+            let b = target("b", B);
+            // Next to each other in the list, and with another between.
+            for targets in [vec![a, near], vec![near, a], vec![a, b, near], vec![near, b, a]] {
+                let image = image();
+                let before = image.bytes(0, SIZE);
+                // Each by itself is right: only the two together are not.
+                for target in &targets {
+                    assert!(verify(image.image(), target).is_ok());
+                }
+                // SAFETY: the test's own memory, which nothing runs.
+                let refused = unsafe { install(image.image(), &targets) }.unwrap_err();
+                let (first, second) = (targets[0], targets[targets.len() - 1]);
+                assert!(
+                    matches!(&refused, Error::Rejected(why) if *why == Reject::Overlap {
+                        first: first.name,
+                        first_rva: first.rva,
+                        second: second.name,
+                        second_rva: second.rva,
+                    }),
+                    "{distance}: {refused}"
+                );
+                assert!(refused.title_unchanged());
+                assert_eq!(image.bytes(0, SIZE), before);
+                for rva in [A, B] {
+                    assert_eq!(protection(image.at(rva)), PAGE_EXECUTE_READ);
+                    assert_eq!(call(&image, rva), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_is_found_before_the_image_is_looked_at() {
+        // Nothing is mapped there, so looking would refuse it as `NotCode`.
+        let image = Image { blake3: "", base: 0x1000, size: SIZE };
+        assert!(matches!(plan(image, &close(0)), Err(Reject::Overlap { .. })));
+        // At the end of the address space, where an interval's end overflows.
+        let [first, second] = [target("a", usize::MAX), target("b", usize::MAX - 4)];
+        assert!(matches!(plan(image, &[first, second]), Err(Reject::Overlap { .. })));
+    }
+
+    #[test]
+    fn jumps_side_by_side_are_both_installed() {
+        let [a, next] = close(JUMP_LEN);
+        for targets in [[a, next], [next, a]] {
+            let image = image();
+            // SAFETY: the test's own memory, which nothing runs.
+            unsafe { install(image.image(), &targets) }.unwrap();
+            for rva in [A, A + JUMP_LEN] {
+                assert_eq!(call(&image, rva), mixed_result());
+            }
+        }
     }
 
     #[test]

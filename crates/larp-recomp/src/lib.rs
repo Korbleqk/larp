@@ -9,9 +9,9 @@
 //!
 //! The functions are replaced all together or not at all:
 //!
-//! 1. the executable's BLAKE3, then every function's bounds, page protection
-//!    and first bytes are checked, and the relays made, with no title byte
-//!    written ([`Error::Rejected`]);
+//! 1. the executable's BLAKE3, then that no two jumps overlap, then every
+//!    function's bounds, page protection and first bytes are checked, and the
+//!    relays made, with no title byte written ([`Error::Rejected`]);
 //! 2. the jumps are written. If one fails, all are taken back
 //!    ([`Error::RolledBack`]);
 //! 3. if one cannot be taken back, the title must not start
@@ -84,6 +84,8 @@ pub enum Reject {
     OtherCode { name: &'static str, rva: usize },
     #[error("{name}: too few bytes are known to place a jump over")]
     ShortSignature { name: &'static str },
+    #[error("{first} at +{first_rva:#x} and {second} at +{second_rva:#x}: their jumps would overlap")]
+    Overlap { first: &'static str, first_rva: usize, second: &'static str, second_rva: usize },
     #[error("{name}: the relay is out of a 32-bit jump's reach")]
     Reach { name: &'static str },
     #[error("no relays: {0}")]
