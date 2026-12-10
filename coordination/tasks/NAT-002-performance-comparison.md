@@ -1,7 +1,7 @@
 # NAT-002 — Reproducible A/B comparison tooling
 
 - Lane: Claude B (`agent-b`)
-- State: ready
+- State: merged (PR #6)
 - Base: `db3710b8945ca0505e30234d21473483e7109966`
 - Branch: `native/NAT-002-performance-comparison`
 

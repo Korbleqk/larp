@@ -1,10 +1,10 @@
 # NAT-003 — Clean-room RAGE architecture atlas
 
-- Lane: unassigned until activation (`agent-a` or `agent-b`)
-- State: draft; blocked until Kimi explicitly marks the fork issue ready
-- Base: assigned by Kimi when the task is activated
+- Lane: Claude A (`agent-a`)
+- State: ready only when fork issue #5 carries `status:ready` and `agent-a`
+- Base: exact integrated commit supplied by Kimi in fork issue #5 at activation; this task file must exist at that commit
 - Branch: `native/NAT-003-rage-architecture-atlas`
-- Depends on: no runtime dependency; activation waits for an available lane and Kimi's current task graph
+- Depends on: no runtime dependency; activated by Kimi after NAT-001 and NAT-002 integration
 
 ## Objective
 
@@ -21,12 +21,22 @@ Do not modify runtime code, shaders, build files, workflows, task contracts, exi
 
 ## Reference and clean-room boundary
 
-1. Human maintainers decide which external reference materials may be consulted. The agent must not download, import or commit decompiled source, game files, proprietary SDK material, assets, dumps or credentials.
+1. Only external references explicitly approved by Kimi in this task may be consulted. The agent must not clone, import or commit decompiled source, game files, proprietary SDK material, assets, dumps or credentials. Read the approved reference through public web pages only; do not copy its source files into the workspace.
 2. Do not copy decompiled code, pseudocode, expressive constant tables, inline byte sequences or asset data into the repository. Record architectural behavior and relationships in original prose instead.
 3. Do not treat another title, platform or RAGE revision as proof of behavior in this target.
 4. No access-control circumvention or legal conclusion is part of this task. If reference provenance or permission is unclear, stop and ask Kimi.
 5. Use only redacted target observations derived from authorized inputs. No absolute paths, usernames, hostnames, tokens, copyrighted assets or private logs.
 6. When a reference is unavailable or a claim cannot be verified, record `unknown`; never fill gaps with plausible-sounding detail.
+
+## Approved external reference
+
+For this activation, the only approved decompilation reference is:
+
+- `q8j-dev/gta-6-decompile`, commit `63a8050170fcc8ce56dbbf81d8b141711d4eca4a`, publicly readable at `https://github.com/q8j-dev/gta-6-decompile`.
+
+Its `README.md` and `PROGRESS.md` establish scope and self-reported matching coverage only. Coverage, exact-match and similarity numbers are not semantic-correctness evidence. Generated function names, recovered paths and decompiled bodies may be wrong even when they compile. Every architectural claim taken from this reference remains an `external-hypothesis` until independently observed on the exact target.
+
+Consult only files needed for a numbered atlas question. Cite the repository commit and file path at document granularity, but do not reproduce function bodies, pseudocode, expressive constant tables or inline byte sequences. Do not broaden the reference set without a new Kimi decision.
 
 ## Required atlas structure
 
