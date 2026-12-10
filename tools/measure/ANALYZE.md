@@ -11,11 +11,33 @@ identity hashes (`--game`, `--save`, ...) read the whole files you name, locally
 the report.
 
 If you plan to share a Windows capture, run `analyze.py` on the PC that recorded it.
-`host.cpu` and `host.ram_bytes` describe the PC running the analyzer. Copying the same
-three input files to another PC can therefore change those fields while the captured frame
-times stay the same. For a log you received from someone else, its startup `cpu` line
-names the original processor. The first number on its `memory` line gives physical RAM
-in whole MiB. The later commit-limit number includes the page file.
+`host.cpu`, `host.gpu`, `host.driver` and `host.ram_bytes` describe the PC running the analyzer,
+not proof of which processor or GPU rendered the title. Copying the same three input files to
+another PC can therefore change those fields while the captured frame times stay the same.
+For a log you received from someone else, its startup `cpu` line names the original processor.
+The first number on its `memory` line gives physical RAM in whole MiB. The later commit-limit
+number includes the page file.
+
+GPU discovery first uses `nvidia-smi`: it accepts one complete name/driver pair, including
+several NVIDIA rows with exactly the same identity, and never combines fields from different
+sources. Different or incomplete identities across several NVIDIA adapters are ambiguous. If
+NVIDIA discovery is unavailable, fails or is incomplete, a bounded, non-interactive PowerShell
+CIM query reads `Win32_VideoController.Name` and `DriverVersion` as JSON. CIM is accepted only
+when it enumerates exactly one adapter with both values; multiple adapters, even identical ones,
+are not disambiguated by vendor, order or apparent activity. An ambiguous or unreadable identity
+stays `null` and does not change the capture verdict.
+
+On a multi-adapter PC, or when analyzing the capture elsewhere, explicitly identify the analyzer
+host with both overrides (neither value is executed or combined with discovered values):
+
+```powershell
+python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
+  --scene-id town --measure-sec 300 --presentmon-exit 0 `
+  --host-gpu "AMD Radeon RX 7900 XTX" --host-driver "32.0.12033.1030"
+```
+
+These host fields are metadata only. NAT-002 comparison tooling remains responsible for rejecting
+or qualifying comparisons with missing or differing identity; these options do not relax its checks.
 
 ```powershell
 python tools\measure\analyze.py --summary measure-out\main-1.summary.json `

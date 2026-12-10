@@ -6,17 +6,24 @@ in temp dirs, and the host lookup is patched (see support.py).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 from pathlib import Path
 
-import support
-from support import analyze
+# Also importable as tools.measure.tests.test_analyze, where this folder is not on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import support  # noqa: E402
+from support import analyze  # noqa: E402
 
 
 def text_of(path: Path, encoding: str) -> str:
@@ -878,6 +885,304 @@ class AnalyzeTests(unittest.TestCase):
         with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
             metrics = analyze.compute_metrics(summary, [33.0, 16.0, 50.0])
         self.assertEqual(metrics["max_ms"], 50.0)
+
+
+NVIDIA = ("NVIDIA RTX A4500", "551.86")
+AMD = ("AMD Radeon RX 7900 XTX", "32.0.12033.1030")
+INTEL = ("Intel(R) Arc(TM) A770 Graphics", "32.0.101.6299")
+
+
+def smi(*rows) -> str:
+    """What nvidia-smi prints for these (name, driver) rows."""
+    return "".join(f"{name}, {driver}\n" for name, driver in rows)
+
+
+def adapter(name, driver) -> dict:
+    return {"Name": name, "DriverVersion": driver}
+
+
+def cim(*pairs) -> bytes:
+    """What the CIM query prints for these (name, driver) pairs."""
+    return (json.dumps([adapter(*pair) for pair in pairs]) + "\r\n").encode("utf-8")
+
+
+class GpuIdentityTests(unittest.TestCase):
+    """The GPU's name and driver: every command's output is made up here."""
+
+    NO_COMMAND = FileNotFoundError(2, "not found")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="larp-analyze-gpu-test-")
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def commands(self, nvidia, video):
+        """Replace subprocess.run: ``nvidia`` and ``video`` (the CIM query) are each output, (exit code, output), or an exception."""
+        self.calls = []
+
+        def run(argv, **kwargs):
+            # Bounded, and never through a shell.
+            self.assertIsInstance(argv, list)
+            self.assertFalse(kwargs.get("shell"))
+            self.assertGreater(kwargs["timeout"], 0)
+            if argv[0] == "nvidia-smi":
+                name, answer = "nvidia-smi", nvidia
+            elif argv[0] == "powershell" and "Win32_VideoController" in argv[-1]:
+                self.assertIn("-NonInteractive", argv)
+                self.assertIn("-NoProfile", argv)
+                self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+                name, answer = "cim", video
+            else:
+                raise self.NO_COMMAND
+            self.calls.append(name)
+            if isinstance(answer, BaseException):
+                raise answer
+            code, output = answer if isinstance(answer, tuple) else (0, answer)
+            return mock.Mock(returncode=code, stdout=output)
+
+        return mock.patch.object(analyze.subprocess, "run", run)
+
+    def discover(self, nvidia, video=NO_COMMAND):
+        with self.commands(nvidia, video):
+            return analyze._gpu_info()
+
+    # -- nvidia-smi ------------------------------------------------------------
+
+    def test_nvidia(self):
+        self.assertEqual(self.discover(smi(NVIDIA)), NVIDIA)
+        # CIM is not asked, so its other name and version for the same card cannot get in.
+        self.assertEqual(self.calls, ["nvidia-smi"])
+
+    def test_nvidia_row_among_warnings(self):
+        for text in (smi(NVIDIA) + "WARNING: infoROM is corrupted at gpu 0000:01:00.0\n", "\n" + smi(NVIDIA) + "\n"):
+            self.assertEqual(self.discover(text), NVIDIA)
+
+    def test_identical_nvidia_adapters_are_one_identity(self):
+        self.assertEqual(self.discover(smi(NVIDIA, NVIDIA)), NVIDIA)
+
+    def test_different_nvidia_adapters_are_ambiguous(self):
+        other = ("NVIDIA GeForce RTX 3060", NVIDIA[1])
+        for rows in ((NVIDIA, other), (other, NVIDIA), (NVIDIA, other, NVIDIA), (NVIDIA, (NVIDIA[0], "[N/A]")),
+                     (("", NVIDIA[1]), NVIDIA)):
+            with self.subTest(rows=rows):
+                # A CIM list that happens to hold one of them does not settle which.
+                self.assertEqual(self.discover(smi(*rows), cim(NVIDIA)), (None, None))
+                self.assertEqual(self.calls, ["nvidia-smi"])
+
+    def test_nvidia_failure_without_a_fallback(self):
+        for failure in (
+            self.NO_COMMAND,
+            PermissionError(13, "denied"),
+            subprocess.TimeoutExpired(["nvidia-smi"], 5),
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+            (9, smi(NVIDIA)),
+            "",
+            "No devices were found\n",
+        ):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.discover(failure), (None, None))
+                self.assertEqual(self.calls, ["nvidia-smi", "cim"])
+
+    # -- the CIM fallback --------------------------------------------------------
+
+    def test_single_adapter(self):
+        for pair in (AMD, INTEL, ("Carte graphique \u00ae \u4e2d", "1.2.3.4")):
+            for failure in (self.NO_COMMAND, (9, ""), "", subprocess.TimeoutExpired(["nvidia-smi"], 5)):
+                with self.subTest(pair=pair, failure=failure):
+                    self.assertEqual(self.discover(failure, cim(pair)), pair)
+
+    def test_json_object_and_array_are_the_same(self):
+        one = json.dumps(adapter(*AMD))
+        for text in (one, f"[{one}]", f"\r\n[{one}]\r\n", json.dumps([adapter(*AMD)], indent=4)):
+            for data in (text.encode("utf-8"), b"\xef\xbb\xbf" + text.encode("utf-8")):
+                with self.subTest(data=data):
+                    self.assertEqual(self.discover(self.NO_COMMAND, data), AMD)
+
+    def test_blanks_around_a_value_are_dropped(self):
+        self.assertEqual(self.discover(self.NO_COMMAND, cim((f" {AMD[0]} ", f"{AMD[1]}\t"))), AMD)
+
+    def test_several_adapters_are_ambiguous(self):
+        basic = ("Microsoft Basic Display Adapter", "10.0.26100.1")
+        for pairs in (
+            (AMD, INTEL), (INTEL, AMD), (NVIDIA, INTEL), (AMD, basic), (basic, AMD),
+            (AMD, AMD),  # two of the same card
+            (AMD, (INTEL[0], None)), ((None, None), AMD), (("", ""), AMD),  # only one is complete
+            (AMD, INTEL, NVIDIA),
+        ):
+            with self.subTest(pairs=pairs):
+                self.assertEqual(self.discover(self.NO_COMMAND, cim(*pairs)), (None, None))
+
+    def test_what_looks_active_or_preferred_is_not_picked(self):
+        listed = [
+            {**adapter(*INTEL), "Status": "Error", "CurrentHorizontalResolution": None},
+            {**adapter(*AMD), "Status": "OK", "CurrentHorizontalResolution": 3840},
+        ]
+        self.assertEqual(self.discover(self.NO_COMMAND, json.dumps(listed).encode()), (None, None))
+
+    def test_incomplete_adapter(self):
+        for item in (
+            adapter(AMD[0], None), adapter(None, AMD[1]), adapter(AMD[0], ""), adapter("", AMD[1]),
+            adapter(AMD[0], " \t"), adapter(" ", AMD[1]), adapter(AMD[0], 32), adapter([AMD[0]], AMD[1]),
+            adapter(True, AMD[1]), adapter({}, {}), {"Name": AMD[0]}, {"DriverVersion": AMD[1]}, {},
+            {"name": AMD[0], "driverversion": AMD[1]},
+        ):
+            with self.subTest(item=item):
+                self.assertEqual(self.discover(self.NO_COMMAND, json.dumps([item]).encode()), (None, None))
+
+    def test_malformed_cim_output(self):
+        good = cim(AMD)
+        for data in (
+            b"", b"\r\n", b"[]", b"null", b"true", b"7", b'"text"', b"[null]", b'["text"]', b"[[]]",
+            good[:-5], good + good, b"warning\r\n" + good, b"Name : AMD\r\nDriverVersion : 1\r\n",
+            b"\xff\xfe" + good.decode().encode("utf-16-le"), b'[{"Name":"\xff","DriverVersion":"1"}]',
+            b"[" * 100000,
+        ):
+            with self.subTest(data=data[:40]):
+                self.assertEqual(self.discover(self.NO_COMMAND, data), (None, None))
+
+    def test_cim_failure(self):
+        for failure in (
+            subprocess.TimeoutExpired(["powershell"], 8, output=cim(AMD)),
+            (1, cim(AMD)),
+            (-1073741510, cim(AMD)),
+            self.NO_COMMAND,
+            PermissionError(13, "denied"),
+        ):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.discover(self.NO_COMMAND, failure), (None, None))
+                self.assertEqual(self.calls, ["nvidia-smi", "cim"])
+
+    # -- one source for both -------------------------------------------------------
+
+    def test_sources_are_not_mixed(self):
+        for row in ((NVIDIA[0], ""), ("", NVIDIA[1]), (NVIDIA[0], "[N/A]"), ("[Unknown Error]", NVIDIA[1])):
+            for video, expected in (
+                (cim(AMD), AMD),
+                (cim((AMD[0], None)), (None, None)),
+                (cim((None, AMD[1])), (None, None)),
+                (cim(AMD, INTEL), (None, None)),
+                (b"", (None, None)),
+                (self.NO_COMMAND, (None, None)),
+            ):
+                with self.subTest(row=row, video=video):
+                    self.assertEqual(self.discover(smi(row), video), expected)
+                    self.assertEqual(self.calls, ["nvidia-smi", "cim"])
+
+    # -- the overrides and the report ------------------------------------------------
+
+    def run_report(self, *args, nvidia=NO_COMMAND, video=NO_COMMAND, hostname="TESTHOST"):
+        """A whole run on this machine's host_info; return (exit code, report)."""
+        paths = support.write_run(self.dir)
+        with self.commands(nvidia, video), \
+                mock.patch.object(analyze, "_cpu_name", lambda: "Test CPU"), \
+                mock.patch.object(analyze, "_hostname", lambda: hostname):
+            code = analyze.main(["--summary", str(paths["summary"]), *args])
+        self.report_text = paths["report"].read_text(encoding="utf-8")
+        report = json.loads(self.report_text)
+        support.assert_valid_report(self, report)
+        return code, report
+
+    def assert_identity(self, report, pair):
+        self.assertEqual((report["host"]["gpu"], report["host"]["driver"]), pair)
+
+    def test_report_of_each_vendor(self):
+        for pair, nvidia, video in (
+            (NVIDIA, smi(NVIDIA), self.NO_COMMAND), (AMD, self.NO_COMMAND, cim(AMD)), (INTEL, (9, ""), cim(INTEL)),
+        ):
+            with self.subTest(pair=pair):
+                code, report = self.run_report(nvidia=nvidia, video=video)
+                self.assertEqual(code, 0)
+                self.assert_identity(report, pair)
+
+    def test_missing_identity_does_not_change_the_verdict(self):
+        for video in (cim(AMD, INTEL), b"oops", subprocess.TimeoutExpired(["powershell"], 8)):
+            code, report = self.run_report(video=video)
+            self.assertEqual((code, report["status"], report["flags"]), (0, "pass", []))
+            self.assert_identity(report, (None, None))
+
+    def test_override(self):
+        code, report = self.run_report("--host-gpu", AMD[0], "--host-driver", AMD[1])
+        self.assertEqual(code, 0)
+        self.assert_identity(report, AMD)
+        # The rest of the host is still discovered.
+        self.assertEqual(report["host"]["cpu"], "Test CPU")
+
+    def test_override_wins_over_discovery(self):
+        for nvidia, video in ((smi(NVIDIA), cim(NVIDIA)), (self.NO_COMMAND, cim(INTEL)), (self.NO_COMMAND, cim(INTEL, NVIDIA))):
+            with self.subTest(nvidia=nvidia, video=video):
+                _, report = self.run_report("--host-gpu", AMD[0], "--host-driver", AMD[1], nvidia=nvidia, video=video)
+                self.assert_identity(report, AMD)
+                # Discovery is not even asked: nothing of it can be mixed in.
+                self.assertEqual(self.calls, [])
+
+    def test_override_order_and_spelling(self):
+        for args in (["--host-driver", AMD[1], "--host-gpu", AMD[0]], [f"--host-gpu={AMD[0]}", f"--host-driver={AMD[1]}"],
+                     ["--host-gpu", f"  {AMD[0]} ", "--host-driver", f"\t{AMD[1]}"]):
+            _, report = self.run_report(*args)
+            self.assert_identity(report, AMD)
+
+    def test_override_of_a_run_that_is_no_pass(self):
+        paths = support.write_run(self.dir, tag="failed", omit=("summary",))
+        with self.commands(self.NO_COMMAND, self.NO_COMMAND), mock.patch.object(analyze, "_cpu_name", lambda: None):
+            code = analyze.main(["--summary", str(paths["summary"]), "--host-gpu", AMD[0], "--host-driver", AMD[1]])
+        self.assertEqual(code, 2)
+        report = json.loads(paths["report"].read_text(encoding="utf-8"))
+        support.assert_valid_report(self, report)
+        self.assert_identity(report, AMD)
+
+    def test_partial_or_blank_override_is_rejected(self):
+        for args, message in (
+            (["--host-gpu", AMD[0]], "must be given together"),
+            (["--host-driver", AMD[1]], "must be given together"),
+            (["--host-gpu", ""], "must be given together"),
+            (["--host-gpu", AMD[0], "--host-driver", ""], "must not be blank"),
+            (["--host-gpu", AMD[0], "--host-driver", " \t"], "must not be blank"),
+            (["--host-gpu", "", "--host-driver", AMD[1]], "must not be blank"),
+            (["--host-gpu", " ", "--host-driver", AMD[1]], "must not be blank"),
+            (["--host-gpu=", "--host-driver="], "must not be blank"),
+            (["--host-gpu"], "expected one argument"),
+        ):
+            with self.subTest(args=args):
+                paths = support.write_run(self.dir)
+                printed = io.StringIO()
+                # Discovery would have succeeded; it does not fill the gap.
+                with self.commands(smi(NVIDIA), cim(AMD)), contextlib.redirect_stderr(printed), \
+                        self.assertRaises(SystemExit) as caught:
+                    analyze.main(["--summary", str(paths["summary"]), *args])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(message, printed.getvalue())
+                self.assertEqual(self.calls, [])
+                self.assertFalse(paths["report"].exists())
+                self.assertFalse(paths["md"].exists())
+
+    def test_identity_is_redacted_like_the_rest_of_the_report(self):
+        for text, leak, shown in (
+            (r"C:\Users\alice\gpu", "alice", "<USER>"),
+            (r"\\fileserver\share\gpu", "fileserver", "<UNC>"),
+            ("/home/alice/gpu", "alice", "<USER>"),
+            ("GPU of TESTHOST", "TESTHOST", "GPU of <HOST>"),
+            ("GPU of alice@example.com", "alice", "GPU of <EMAIL>"),
+            ("GPU at 192.168.1.50", "192.168", "GPU at <IP>"),
+        ):
+            for how in ("override", "cim"):
+                with self.subTest(text=text, how=how):
+                    if how == "override":
+                        _, report = self.run_report("--host-gpu", text, "--host-driver", AMD[1])
+                    else:
+                        _, report = self.run_report(video=cim((text, AMD[1])))
+                    # A driver version can look like an address: version fields are kept as they are.
+                    self.assert_identity(report, (shown, AMD[1]))
+                    self.assertNotIn(leak, self.report_text)
+
+    def test_identity_is_data_not_a_command(self):
+        text = "x'; Remove-Item y; $(calc) `whoami` & echo"
+        _, report = self.run_report("--host-gpu", text, "--host-driver", "1.2.3.4")
+        self.assert_identity(report, (text, "1.2.3.4"))
+        self.assertEqual(self.calls, [])
+        _, report = self.run_report(video=cim((text, "1.2.3.4")))
+        self.assert_identity(report, (text, "1.2.3.4"))
+        # Read once, and handed to nothing else.
+        self.assertEqual(self.calls, ["nvidia-smi", "cim"])
 
 
 if __name__ == "__main__":
