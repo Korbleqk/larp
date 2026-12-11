@@ -4428,7 +4428,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
-        let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let recorded = self.record_before(list, true, "dispatch", || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4456,18 +4456,25 @@ impl State {
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
-    /// the bound pipeline (`what`: the command as recorded): what it reads
+    /// the bound pipeline (`kind`: its kind in a word, `what`: the command as
+    /// recorded, asked only for a watched program): what it reads
     /// is recorded, and what [`crate::passrec::after`] copies of what it
     /// writes.
     #[cfg(feature = "diagnostics")]
-    fn record_before(&self, list: &HostList, compute: bool, what: impl FnOnce() -> String) -> Option<crate::passrec::Token> {
+    fn record_before(
+        &self,
+        list: &HostList,
+        compute: bool,
+        kind: &'static str,
+        what: impl FnOnce() -> String,
+    ) -> Option<crate::passrec::Token> {
         if !crate::passrec::on() {
             return None;
         }
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, p, kind, what, || self.record_views(p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -5262,7 +5269,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let recorded = self.record_before(list, false, "mesh", || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -6647,8 +6654,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded =
-                self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            let recorded = self.record_before(list, false, "draw", || {
+                format!("draw {count}x{instances} from {from} instance {first_instance}")
+            });
             let hud = self.hud_viewport();
             let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
@@ -6947,7 +6955,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || {
+            let recorded = self.record_before(list, false, "indexed", || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             let hud = self.hud_viewport();
@@ -7170,7 +7178,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
         #[cfg(feature = "diagnostics")]
-        let recorded = self.record_before(list, kind == DISPATCH, || {
+        let recorded = self.record_before(list, kind == DISPATCH, "indirect", || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
         // SAFETY: an open list with everything set; the scratch buffer and
