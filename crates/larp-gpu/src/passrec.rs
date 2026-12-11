@@ -624,18 +624,21 @@ fn take_candidates(trails: &Mutex<Option<Trails>>, list: u64) -> Vec<Candidate> 
     taken
 }
 
-/// Drops the trails of lists with no command for [`GIVE_UP`] frames.
-fn give_up_trails(trails: &Mutex<Option<Trails>>, frame: u64) {
+/// Drops the trails of lists with no command for [`GIVE_UP`] frames and
+/// returns their candidates, for the present that drops them.
+fn give_up_trails(trails: &Mutex<Option<Trails>>, frame: u64) -> u64 {
+    let mut omitted = 0;
     if let Some(Trails { lists, candidates }) = lock(trails).as_mut() {
         lists.retain(|_, t| {
             let keep = t.frame + GIVE_UP >= frame;
             if !keep {
                 *candidates -= t.candidates.len();
-                OMITTED.fetch_add(t.candidates.len() as u64, Relaxed);
+                omitted += t.candidates.len() as u64;
             }
             keep
         });
     }
+    omitted
 }
 
 fn keep_candidate(f: &mut Frame, candidate: Candidate) {
@@ -1486,21 +1489,22 @@ static SAVES: Mutex<Saves> = Mutex::new(Saves { written: 0, armed_at: 0 });
 pub(crate) fn presented(frame: u64) {
     let Some(c) = config() else { return };
     let host_present = crate::host::started();
+    // What was left on lists never submitted belongs to this present, not the
+    // next one (which a save or the toggle may never reach).
+    let expired = give_up_trails(&TRAILS, frame);
     {
         let mut frames = lock(&FRAMES);
         let into = if TOGGLE.load(Relaxed) { &mut frames.toggle } else { &mut frames.ring };
         let f = frame_in(into, frame);
         f.present = Some(PRESENT_AT.load(Relaxed));
         f.host_present = Some(host_present);
-        f.omitted += OMITTED.swap(0, Relaxed);
+        f.omitted += expired + OMITTED.swap(0, Relaxed);
         // Also where no watched execution is submitted (`submitted` trims
         // too): the ring holds the frames kept and the one in hand.
         while frames.ring.len() > RING_FRAMES + 1 {
             frames.ring.pop_front();
         }
     }
-    // What was left on lists never submitted.
-    give_up_trails(&TRAILS, frame);
     {
         let mut pending = lock(&PENDING);
         if let Some(p) = pending.as_mut() {
@@ -2661,9 +2665,10 @@ mod tests {
         watched_one(&t, 1);
         let held = || lock(&t).as_ref().map(|t| (t.lists.len(), t.candidates)).unwrap();
         assert_eq!(held(), (TRAILS_MOST, 1));
-        give_up_trails(&t, 1 + GIVE_UP);
+        assert_eq!(give_up_trails(&t, 1 + GIVE_UP), 0);
         assert_eq!(held(), (TRAILS_MOST, 1));
-        give_up_trails(&t, 2 + GIVE_UP);
+        // The present that expires the list receives its omitted candidate.
+        assert_eq!(give_up_trails(&t, 2 + GIVE_UP), 1);
         assert_eq!(held(), (0, 0));
     }
 
