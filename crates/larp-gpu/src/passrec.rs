@@ -3,7 +3,9 @@
 //! the card: its textures copied before and after it, its tables' constants
 //! as the title had them at the bind and at the submission and as the card
 //! reads them, and where it stands among the run's submissions. The title's
-//! clears are lines among them ([`clear`]).
+//! clears are lines among them ([`clear`]). Each execution also has a
+//! `candidate` line: its number in the process, its queue and threads, and
+//! the commands beside it in its list ([`note`]).
 //!
 //! Two ways to keep it:
 //! - The ring: the copies go into one buffer on the card, the records of the
@@ -54,6 +56,12 @@ struct Watch {
     prefix: String,
     /// Textures too (no `:c` suffix).
     textures: bool,
+}
+
+impl Watch {
+    fn matches(&self, hash: &str) -> bool {
+        hash.get(..self.prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&self.prefix))
+    }
 }
 
 /// Frames the ring keeps, sized to the flash detector's 4 slots (`SLOTS`): a
@@ -190,6 +198,41 @@ pub fn on() -> bool {
     config().is_some()
 }
 
+/// A stage of a pipeline as a candidate's line names it.
+struct StageId<'a> {
+    stage: &'a str,
+    /// What `LARP_RECORD` and the other lines know its program by (16 hex
+    /// digits), and all of it; a stage the layer made has no program.
+    short: &'a str,
+    digest: Option<blake3::Hash>,
+    /// Of a quad mask variant: the program's, or the stage the layer gave it.
+    quad: bool,
+}
+
+fn stage_ids(p: &HostPipeline) -> impl Iterator<Item = StageId<'_>> {
+    p.stages.iter().map(|s| {
+        let digest = s.shader.digest();
+        let quad = s.quad || (p.quad_stage && digest.is_none());
+        StageId { stage: s.shader.stage, short: &s.shader.hash, digest, quad }
+    })
+}
+
+/// The stages' names and full digests.
+fn identity<'a>(stages: impl Iterator<Item = StageId<'a>>) -> String {
+    stages
+        .map(|s| {
+            let digest = s.digest.map_or_else(|| "unknown".to_owned(), |d| d.to_hex().to_string());
+            format!("{}:{digest}{}", s.stage, if s.quad { "+quad-mask" } else { "" })
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The stages that are watched.
+fn matching<'a>(watch: &[Watch], stages: impl Iterator<Item = StageId<'a>>) -> String {
+    identity(stages.filter(|s| watch.iter().any(|w| w.matches(s.short))))
+}
+
 /// The watched entry a stage of `p` matches first, and whether any entry it
 /// matches wants textures.
 fn watched(p: &HostPipeline) -> Option<(usize, bool)> {
@@ -197,9 +240,8 @@ fn watched(p: &HostPipeline) -> Option<(usize, bool)> {
     let mut found = None;
     let mut textures = false;
     for s in &p.stages {
-        let hash = s.shader.hash.as_bytes();
         for (i, w) in c.watch.iter().enumerate() {
-            if hash.len() >= w.prefix.len() && hash[..w.prefix.len()].eq_ignore_ascii_case(w.prefix.as_bytes()) {
+            if w.matches(&s.shader.hash) {
                 found.get_or_insert(i);
                 textures |= w.textures;
             }
@@ -348,6 +390,9 @@ struct Frame {
     execs: Vec<Exec>,
     /// Executions counted only: program, count, first and last submission.
     counted: Vec<(String, u64, u64, u64)>,
+    /// Executions of watched programs, and how many more there were.
+    candidates: Vec<Candidate>,
+    omitted: u64,
 }
 
 #[derive(Default)]
@@ -377,6 +422,272 @@ static FIRSTS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ----------------------------------------------------------------------------
+// Candidates: which execution of a watched program this is, and where
+
+/// At most: names for threads, command lists followed, candidates on lists
+/// not yet submitted, and candidates of a frame. What is past a bound is left
+/// out and counted, or `unknown`.
+const THREADS_MOST: u32 = 256;
+const TRAILS_MOST: usize = 4096;
+const WAITING_CANDIDATES: usize = 16384;
+const FRAME_CANDIDATES: usize = 4096;
+
+/// Names for this process's threads: numbers in the order they are first
+/// asked for, each given once and never again, so that two threads never
+/// share one. Past the bound a thread has no name.
+struct ThreadNames {
+    next: AtomicU32,
+    most: u32,
+}
+
+impl ThreadNames {
+    const fn new(most: u32) -> ThreadNames {
+        ThreadNames { next: AtomicU32::new(0), most }
+    }
+
+    fn take(&self) -> Option<u32> {
+        self.next.fetch_update(Relaxed, Relaxed, |n| (n < self.most).then_some(n + 1)).ok()
+    }
+}
+
+/// This thread's name, the same each time it asks.
+fn this_thread() -> Option<u32> {
+    static NAMES: ThreadNames = ThreadNames::new(THREADS_MOST);
+    thread_local! {
+        static NAME: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+    }
+    NAME.get().unwrap_or_else(|| {
+        let name = NAMES.take();
+        NAME.set(Some(name));
+        name
+    })
+}
+
+/// The title queue's kind (none: not known) and the host queue
+/// (`crate::queues`) of a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Queues {
+    title: Option<u32>,
+    host: usize,
+}
+
+thread_local! {
+    static SUBMITTING: std::cell::Cell<Option<Queues>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, the queues this thread's host submission is for
+/// (`crate::queue`).
+#[must_use]
+pub(crate) struct Submitting(Option<Option<Queues>>);
+
+impl Submitting {
+    pub(crate) fn to(title: Option<u32>, host: usize) -> Submitting {
+        if on() { Submitting::enter(Queues { title, host }) } else { Submitting(None) }
+    }
+
+    fn enter(queues: Queues) -> Submitting {
+        Submitting(Some(SUBMITTING.replace(Some(queues))))
+    }
+}
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            SUBMITTING.set(before);
+        }
+    }
+}
+
+/// A command the recorder hears of: its kind, and its pipeline's stages
+/// ([`identity`]) if it has any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Command {
+    kind: &'static str,
+    program: Option<String>,
+}
+
+/// Set at the submission of a candidate's list.
+struct Sent {
+    submission: u64,
+    in_submission: u32,
+    frame: u64,
+    queues: Option<Queues>,
+    thread: Option<u32>,
+}
+
+/// An execution of a watched program.
+struct Candidate {
+    /// Its number among the process's, from 1.
+    ordinal: u64,
+    /// Its `exec` line's number, if it has one.
+    exec: u64,
+    list: u64,
+    record_frame: u64,
+    toggle: bool,
+    /// The stages that match `LARP_RECORD`.
+    matched: String,
+    command: Command,
+    thread: Option<u32>,
+    /// The commands heard of before and after it in its list.
+    previous: Option<Command>,
+    next: Option<Command>,
+    sent: Option<Sent>,
+}
+
+/// What [`note`] is told of a watched program's execution.
+struct Selected {
+    exec: u64,
+    matched: String,
+    toggle: bool,
+}
+
+/// A host list's commands as far as a candidate's neighbours need them.
+#[derive(Default)]
+struct Trail {
+    /// The frame of its last command.
+    frame: u64,
+    last: Option<Command>,
+    /// The last candidate is the last command.
+    awaits: bool,
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Default)]
+struct Trails {
+    /// By list id, which no two recordings share ([`HostList::id`]): a
+    /// neighbour is never another list's.
+    lists: HashMap<u64, Trail>,
+    /// The candidates in them.
+    candidates: usize,
+}
+
+static TRAILS: Mutex<Option<Trails>> = Mutex::new(None);
+static ORDINAL: AtomicU64 = AtomicU64::new(0);
+/// Candidates past a bound or on lists never submitted, since the last present.
+static OMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// `command` is recorded next on `list`; `selected`, if its program is
+/// watched. Nothing with the recorder off.
+fn note(c: Option<&Config>, trails: &Mutex<Option<Trails>>, list: u64, frame: u64, command: Command, selected: Option<Selected>) {
+    if c.is_none() {
+        return;
+    }
+    let mut trails = lock(trails);
+    // Under the lock: a list's ordinals rise in the order of its commands.
+    let candidate = selected.map(|s| Candidate {
+        ordinal: ORDINAL.fetch_add(1, Relaxed) + 1,
+        exec: s.exec,
+        list,
+        record_frame: frame,
+        toggle: s.toggle,
+        matched: s.matched,
+        command: command.clone(),
+        thread: this_thread(),
+        previous: None,
+        next: None,
+        sent: None,
+    });
+    let Trails { lists, candidates } = trails.get_or_insert_default();
+    if lists.len() >= TRAILS_MOST && !lists.contains_key(&list) {
+        OMITTED.fetch_add(u64::from(candidate.is_some()), Relaxed);
+        return;
+    }
+    let trail = lists.entry(list).or_default();
+    trail.frame = frame;
+    if std::mem::take(&mut trail.awaits)
+        && let Some(before) = trail.candidates.last_mut()
+    {
+        before.next = Some(command.clone());
+    }
+    let previous = trail.last.replace(command);
+    match candidate {
+        Some(candidate) if *candidates < WAITING_CANDIDATES => {
+            *candidates += 1;
+            trail.candidates.push(Candidate { previous, ..candidate });
+            trail.awaits = true;
+        }
+        Some(_) => _ = OMITTED.fetch_add(1, Relaxed),
+        None => {}
+    }
+}
+
+/// The candidates of a list that is submitted; what it records under another
+/// id is followed anew.
+fn take_candidates(trails: &Mutex<Option<Trails>>, list: u64) -> Vec<Candidate> {
+    let mut trails = lock(trails);
+    let Some(trails) = trails.as_mut() else { return Vec::new() };
+    let taken = trails.lists.remove(&list).map_or_else(Vec::new, |t| t.candidates);
+    trails.candidates -= taken.len();
+    taken
+}
+
+/// Drops the trails of lists with no command for [`GIVE_UP`] frames and
+/// returns their candidates, for the present that drops them.
+fn give_up_trails(trails: &Mutex<Option<Trails>>, frame: u64) -> u64 {
+    let mut omitted = 0;
+    if let Some(Trails { lists, candidates }) = lock(trails).as_mut() {
+        lists.retain(|_, t| {
+            let keep = t.frame + GIVE_UP >= frame;
+            if !keep {
+                *candidates -= t.candidates.len();
+                omitted += t.candidates.len() as u64;
+            }
+            keep
+        });
+    }
+    omitted
+}
+
+fn keep_candidate(f: &mut Frame, candidate: Candidate) {
+    if f.candidates.len() < FRAME_CANDIDATES {
+        f.candidates.push(candidate);
+    } else {
+        f.omitted += 1;
+    }
+}
+
+/// The candidate's line of the index.
+fn candidate_line(c: &Candidate) -> String {
+    const UNKNOWN: &str = "unknown";
+    let number = |n: Option<u64>| n.map_or(UNKNOWN.to_owned(), |n| n.to_string());
+    let thread = |t: Option<u32>| t.map_or(UNKNOWN.to_owned(), |t| format!("t{t}"));
+    let program = |c: Option<&Command>| c.and_then(|c| c.program.clone()).unwrap_or_else(|| UNKNOWN.to_owned());
+    let kind = |c: Option<&Command>| c.map_or(UNKNOWN, |c| c.kind);
+    let sent = c.sent.as_ref();
+    let queues = sent.and_then(|s| s.queues);
+    let title = match queues.and_then(|q| q.title) {
+        None => UNKNOWN.to_owned(),
+        Some(0) => "direct".to_owned(),
+        Some(2) => "compute".to_owned(),
+        Some(3) => "copy".to_owned(),
+        Some(kind) => format!("kind-{kind}"),
+    };
+    let (previous, next) = (c.previous.as_ref(), c.next.as_ref());
+    format!(
+        "candidate {} exec {} frame {} submission {} list-in-submission {} list {} recorded-at-frame {} command {} matched {} \
+         program {} title-queue {title} host-queue {} record-thread {} submit-thread {} previous {} \
+         previous-program {} next {} next-program {} unhooked-between {UNKNOWN}",
+        c.ordinal,
+        c.exec,
+        number(sent.map(|s| s.frame)),
+        number(sent.map(|s| s.submission)),
+        number(sent.map(|s| u64::from(s.in_submission))),
+        c.list,
+        c.record_frame,
+        c.command.kind,
+        c.matched,
+        program(Some(&c.command)),
+        queues.map_or(UNKNOWN, |q| crate::queues::name(q.host)),
+        thread(c.thread),
+        thread(sent.and_then(|s| s.thread)),
+        kind(previous),
+        program(previous),
+        kind(next),
+        program(next),
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -606,22 +917,36 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
     Some(copy)
 }
 
-/// Before an execution of `p` on `list` (`what`: the command and its
-/// counts as recorded), with the views its tables name (`views`), its
-/// render targets and its depth target (and whether it writes it). Records
-/// what it reads; [`after`] what it wrote.
+/// Before an execution of `p` on `list` (`kind`: the command in a word,
+/// `what`: the command and its counts as recorded), with the views its
+/// tables name (`views`), its render targets and its depth target (and
+/// whether it writes it). Records what it reads; [`after`] what it wrote.
+/// `runs`: the pipeline it runs with, `p` or its quad mask variant; none if
+/// that is not known.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before(
     list: &HostList,
     p: &HostPipeline,
+    runs: Option<&HostPipeline>,
+    kind: &'static str,
     what: impl FnOnce() -> String,
     views: impl FnOnce() -> Vec<Named>,
     targets: &[usize],
     depth: Option<(usize, bool)>,
 ) -> Option<Token> {
     let c = config()?;
-    let (entry, textures) = watched(p)?;
-    add(at::WATCHED, 1);
+    let found = watched(p);
     let record_frame = crate::queue::presented() + 1;
+    let list_id = list.id();
+    let toggle = TOGGLE.load(Relaxed);
+    // Every command, watched or not: it is the neighbour of the one before
+    // and after it.
+    let id = if found.is_some() { NEXT.fetch_add(1, Relaxed) } else { 0 };
+    let selected = found.map(|_| Selected { exec: id, matched: matching(&c.watch, stage_ids(p)), toggle });
+    let program = runs.map(|p| identity(stage_ids(p))).filter(|i| !i.is_empty());
+    note(Some(c), &TRAILS, list_id, record_frame, Command { kind, program }, selected);
+    let (entry, textures) = found?;
+    add(at::WATCHED, 1);
     let full = {
         let mut firsts = lock(&FIRSTS);
         if firsts.len() < c.watch.len() {
@@ -635,10 +960,7 @@ pub(crate) fn before(
         f.1 += 1;
         f.1 <= c.first
     };
-    let id = NEXT.fetch_add(1, Relaxed);
-    let list_id = list.id();
     let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
-    let toggle = TOGGLE.load(Relaxed);
     let mut exec = Exec {
         id,
         program,
@@ -725,17 +1047,20 @@ pub(crate) fn before(
 /// written by none of them: a clear between two of them is the write the
 /// copies cannot show, and its line places it.
 pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> String) {
-    if config().is_none() {
+    let c = config();
+    if c.is_none() {
         return;
     }
     let list_id = list.id();
+    let record_frame = crate::queue::presented() + 1;
+    note(c, &TRAILS, list_id, record_frame, Command { kind: "clear", program: None }, None);
     let mut exec = Exec {
         id: NEXT.fetch_add(1, Relaxed),
         program: format!("clear:{resource:#x}"),
         what: what(),
         list: list_id,
         pos: 0,
-        record_frame: crate::queue::presented() + 1,
+        record_frame,
         toggle: TOGGLE.load(Relaxed),
         submission: 0,
         in_submission: 0,
@@ -1044,7 +1369,9 @@ pub(crate) fn submitted(list: &HostList) {
         s.1 += 1;
         s.1 - 1
     };
+    let candidates = take_candidates(&TRAILS, list.id());
     let Some(mut execs) = lock(&PENDING).as_mut().and_then(|p| p.remove(&list.id())) else {
+        OMITTED.fetch_add(candidates.len() as u64, Relaxed);
         return;
     };
     let frame = crate::queue::presented() + 1;
@@ -1085,7 +1412,15 @@ pub(crate) fn submitted(list: &HostList) {
         });
     }
     let keep = RING_FRAMES;
+    let queues = SUBMITTING.get();
+    let thread = if candidates.is_empty() { None } else { this_thread() };
     let mut frames = lock(&FRAMES);
+    for mut c in candidates {
+        c.sent = Some(Sent { submission: ordinal, in_submission, frame, queues, thread });
+        c.toggle &= folder.is_some();
+        let into = if c.toggle { &mut frames.toggle } else { &mut frames.ring };
+        keep_candidate(frame_in(into, frame), c);
+    }
     for e in execs {
         let into = if e.toggle { &mut frames.toggle } else { &mut frames.ring };
         let f = frame_in(into, frame);
@@ -1154,19 +1489,22 @@ static SAVES: Mutex<Saves> = Mutex::new(Saves { written: 0, armed_at: 0 });
 pub(crate) fn presented(frame: u64) {
     let Some(c) = config() else { return };
     let host_present = crate::host::started();
+    // What was left on lists never submitted belongs to this present, not the
+    // next one (which a save or the toggle may never reach).
+    let expired = give_up_trails(&TRAILS, frame);
     {
         let mut frames = lock(&FRAMES);
         let into = if TOGGLE.load(Relaxed) { &mut frames.toggle } else { &mut frames.ring };
         let f = frame_in(into, frame);
         f.present = Some(PRESENT_AT.load(Relaxed));
         f.host_present = Some(host_present);
+        f.omitted += expired + OMITTED.swap(0, Relaxed);
         // Also where no watched execution is submitted (`submitted` trims
         // too): the ring holds the frames kept and the one in hand.
         while frames.ring.len() > RING_FRAMES + 1 {
             frames.ring.pop_front();
         }
     }
-    // What was left on lists never submitted.
     {
         let mut pending = lock(&PENDING);
         if let Some(p) = pending.as_mut() {
@@ -1602,6 +1940,15 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
         );
         let _ = writeln!(
             t,
+            "# candidate <ordinal>: one execution of a watched program. matched: its watched stages; program: the stages it runs \
+             with (<stage>:<BLAKE3 of the program, 64 hex digits, the first 16 those of the exec lines>; +quad-mask: of the \
+             layer's quad mask variant; unknown: a stage the layer made, no program's; no identity of the pipeline's state); \
+             threads: names of this run, no system's; previous, next: the nearest draw, dispatch or clear by the title in the same host list; \
+             whether another command (a copy, a barrier, ...) lies between is not heard; candidates-omitted <count>: past a \
+             bound, or on lists never submitted"
+        );
+        let _ = writeln!(
+            t,
             "# files: a name that is no file of the folder is a line of packs.txt: <name> <file> <first byte> <bytes>, and \
              for a texture <box w> <box h> <footprint format> <pitch> <rows>"
         );
@@ -1688,6 +2035,12 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
                     if c.submit.is_some() { format!("f{}-e{}-c{k}-submit.bin", e.frame, e.id) } else { "- (not readable)".to_owned() },
                 );
             }
+        }
+        for c in &f.candidates {
+            let _ = writeln!(t, "{}", candidate_line(c));
+        }
+        if f.omitted > 0 {
+            let _ = writeln!(t, "candidates-omitted {}", f.omitted);
         }
         for (program, n, first, last) in &f.counted {
             let _ = writeln!(t, "counted {program} {n} submissions {first}..{last}");
@@ -2077,4 +2430,285 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VS: &str = "vertex:00112233445566aa00112233445566aa00112233445566aa00112233445566aa";
+    const CS: &str = "compute:89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+    fn config() -> Config {
+        Config {
+            watch: vec![Watch { prefix: "89abcdef".to_owned(), textures: false }],
+            first: 4,
+            copies: 0,
+            consts: 0,
+            ring: 0,
+            flash: false,
+            crop: None,
+            depth: false,
+            pool: 0,
+            chunk: 0,
+            backlog: 0,
+            session_cap: 0,
+        }
+    }
+
+    fn trails() -> Mutex<Option<Trails>> {
+        Mutex::new(None)
+    }
+
+    fn command(kind: &'static str, program: &str) -> Command {
+        Command { kind, program: (!program.is_empty()).then(|| program.to_owned()) }
+    }
+
+    fn selected() -> Option<Selected> {
+        Some(Selected { exec: 7, matched: CS.to_owned(), toggle: false })
+    }
+
+    /// A list's command, none of whose programs is watched.
+    fn plain(t: &Mutex<Option<Trails>>, list: u64, kind: &'static str, program: &str) {
+        note(Some(&config()), t, list, 1, command(kind, program), None);
+    }
+
+    fn watched_one(t: &Mutex<Option<Trails>>, list: u64) {
+        note(Some(&config()), t, list, 1, command("dispatch", CS), selected());
+    }
+
+    fn one(t: &Mutex<Option<Trails>>, list: u64) -> Candidate {
+        let mut got = take_candidates(t, list);
+        assert_eq!(got.len(), 1);
+        got.remove(0)
+    }
+
+    #[test]
+    fn ordinals_are_unique_and_rise_across_threads() {
+        let t = trails();
+        let of_threads: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8u64)
+                .map(|list| {
+                    let t = &t;
+                    s.spawn(move || {
+                        for _ in 0..500 {
+                            watched_one(t, list);
+                        }
+                        take_candidates(t, list).iter().map(|c| c.ordinal).collect()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for ordinals in &of_threads {
+            assert!(ordinals.windows(2).all(|w| w[0] < w[1]));
+        }
+        let all: std::collections::HashSet<u64> = of_threads.iter().flatten().copied().collect();
+        assert_eq!(all.len(), 8 * 500);
+        assert!(!all.contains(&0));
+    }
+
+    #[test]
+    fn a_thread_keeps_its_name_and_shares_it_with_none() {
+        let names: Vec<Option<u32>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        let name = this_thread();
+                        assert_eq!(this_thread(), name);
+                        name
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let given: std::collections::HashSet<u32> = names.into_iter().flatten().collect();
+        assert_eq!(given.len(), 8);
+        assert!(given.iter().all(|n| *n < THREADS_MOST));
+    }
+
+    #[test]
+    fn threads_past_the_bound_have_no_name() {
+        let names = ThreadNames::new(2);
+        assert_eq!([names.take(), names.take(), names.take(), names.take()], [Some(0), Some(1), None, None]);
+    }
+
+    #[test]
+    fn neighbours_are_the_commands_around_it_in_its_list() {
+        let t = trails();
+        plain(&t, 1, "indexed", "vertex:unknown");
+        plain(&t, 1, "draw", VS);
+        watched_one(&t, 1);
+        plain(&t, 1, "clear", "");
+        plain(&t, 1, "draw", "vertex:unknown");
+        let c = one(&t, 1);
+        assert_eq!(c.previous, Some(command("draw", VS)));
+        // A command with no program is said, its program is not known.
+        assert_eq!(c.next, Some(command("clear", "")));
+        let line = candidate_line(&c);
+        assert!(line.contains(&format!("previous draw previous-program {VS} next clear next-program unknown")), "{line}");
+        // Commands that have no hook may lie between.
+        assert!(line.ends_with("unhooked-between unknown"), "{line}");
+    }
+
+    #[test]
+    fn a_neighbour_is_never_another_lists() {
+        let t = trails();
+        plain(&t, 1, "draw", VS);
+        watched_one(&t, 2);
+        plain(&t, 1, "draw", VS);
+        let c = one(&t, 2);
+        assert_eq!((c.previous.as_ref(), c.next.as_ref()), (None, None));
+        let line = candidate_line(&c);
+        assert!(line.contains("previous unknown previous-program unknown next unknown next-program unknown"), "{line}");
+        // Nor the same list's once it was submitted.
+        watched_one(&t, 2);
+        assert_eq!(one(&t, 2).previous, None);
+    }
+
+    #[test]
+    fn candidates_of_one_list_are_each_others_neighbours() {
+        let t = trails();
+        watched_one(&t, 1);
+        watched_one(&t, 1);
+        watched_one(&t, 1);
+        let got = take_candidates(&t, 1);
+        let heard = Some(command("dispatch", CS));
+        let around: Vec<_> = got.iter().map(|c| (c.previous.clone(), c.next.clone())).collect();
+        assert_eq!(around, [(None, heard.clone()), (heard.clone(), heard.clone()), (heard, None)]);
+        assert!(got.iter().all(|c| c.command.program.as_deref() == Some(CS) && c.matched == CS));
+    }
+
+    #[test]
+    fn every_stage_is_named_by_its_full_digest() {
+        let full = "89abcdef01234567000102030405060708090a0b0c0d0e0f1011121314151617";
+        let other = "00112233445566aa000102030405060708090a0b0c0d0e0f1011121314151617";
+        let of = |hex: &str| Some(blake3::Hash::from_hex(hex).unwrap());
+        let stages = || {
+            [
+                StageId { stage: "vertex", short: &other[..16], digest: of(other), quad: false },
+                StageId { stage: "pixel", short: &full[..16], digest: of(full), quad: false },
+            ]
+            .into_iter()
+        };
+        // Found by the eight digits `LARP_RECORD` gives, named by all 64.
+        let watch = config().watch;
+        assert_eq!(matching(&watch, stages()), format!("pixel:{full}"));
+        assert_eq!(identity(stages()), format!("vertex:{other},pixel:{full}"));
+        assert_eq!(matching(&watch, stages().take(1)), "");
+    }
+
+    #[test]
+    fn a_quad_mask_variant_is_told_from_its_program() {
+        let full = "89abcdef01234567000102030405060708090a0b0c0d0e0f1011121314151617";
+        let digest = Some(blake3::Hash::from_hex(full).unwrap());
+        let variant = StageId { stage: "pixel", short: &full[..16], digest, quad: true };
+        assert_eq!(identity(std::iter::once(variant)), format!("pixel:{full}+quad-mask"));
+        // The stage the layer gives a pipeline that has none is no program's.
+        let made = StageId { stage: "pixel", short: "0011223344556677-quad-mask", digest: None, quad: true };
+        assert_eq!(identity(std::iter::once(made)), "pixel:unknown+quad-mask");
+    }
+
+    #[test]
+    fn nothing_is_kept_with_the_recorder_off() {
+        let t = trails();
+        note(None, &t, 1, 1, command("dispatch", CS), selected());
+        assert!(lock(&t).is_none());
+        assert!(take_candidates(&t, 1).is_empty());
+        // (The test process has no `LARP_RECORD`.)
+        if !on() {
+            let _queue = Submitting::to(Some(2), crate::queues::COMPUTE);
+            assert_eq!(SUBMITTING.get(), None);
+        }
+    }
+
+    #[test]
+    fn a_submissions_queues_are_its_threads_while_it_lasts() {
+        let outer = Queues { title: Some(0), host: crate::queues::GRAPHICS };
+        let inner = Queues { title: Some(2), host: crate::queues::COMPUTE };
+        {
+            let _outer = Submitting::enter(outer);
+            {
+                let _inner = Submitting::enter(inner);
+                assert_eq!(SUBMITTING.get(), Some(inner));
+                std::thread::scope(|s| s.spawn(|| assert_eq!(SUBMITTING.get(), None)).join().unwrap());
+            }
+            assert_eq!(SUBMITTING.get(), Some(outer));
+        }
+        assert_eq!(SUBMITTING.get(), None);
+    }
+
+    #[test]
+    fn what_is_kept_is_bounded() {
+        let t = trails();
+        for _ in 0..WAITING_CANDIDATES + 3 {
+            watched_one(&t, 1);
+        }
+        for list in 2..TRAILS_MOST as u64 + 10 {
+            plain(&t, list, "draw", VS);
+        }
+        // No room for another list: its candidate is left out.
+        let past = TRAILS_MOST as u64 + 20;
+        watched_one(&t, past);
+        assert_eq!(lock(&t).as_ref().unwrap().lists.len(), TRAILS_MOST);
+        assert!(take_candidates(&t, past).is_empty());
+        let kept = take_candidates(&t, 1);
+        assert_eq!(kept.len(), WAITING_CANDIDATES);
+
+        let mut f = Frame::default();
+        for c in kept {
+            keep_candidate(&mut f, c);
+        }
+        assert_eq!((f.candidates.len(), f.omitted), (FRAME_CANDIDATES, (WAITING_CANDIDATES - FRAME_CANDIDATES) as u64));
+
+        // Taken, they leave room again; given up, they do too.
+        watched_one(&t, 1);
+        let held = || lock(&t).as_ref().map(|t| (t.lists.len(), t.candidates)).unwrap();
+        assert_eq!(held(), (TRAILS_MOST, 1));
+        assert_eq!(give_up_trails(&t, 1 + GIVE_UP), 0);
+        assert_eq!(held(), (TRAILS_MOST, 1));
+        // The present that expires the list receives its omitted candidate.
+        assert_eq!(give_up_trails(&t, 2 + GIVE_UP), 1);
+        assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn a_candidates_line_says_what_is_known_and_nothing_private() {
+        let t = trails();
+        plain(&t, 5, "draw", VS);
+        watched_one(&t, 5);
+        let mut c = one(&t, 5);
+        (c.ordinal, c.thread) = (3, Some(1));
+        c.sent = Some(Sent {
+            submission: 40,
+            in_submission: 2,
+            frame: 9,
+            queues: Some(Queues { title: Some(2), host: crate::queues::COMPUTE }),
+            thread: Some(4),
+        });
+        let mut f = Frame { frame: 9, omitted: 6, ..Frame::default() };
+        keep_candidate(&mut f, c);
+        let text = index_text(&[f], "", "", None, &[]);
+        let line = format!(
+            "candidate 3 exec 7 frame 9 submission 40 list-in-submission 2 list 5 recorded-at-frame 1 command dispatch matched {CS} \
+             program {CS} title-queue compute host-queue compute record-thread t1 submit-thread t4 previous draw \
+             previous-program {VS} next unknown next-program unknown unhooked-between unknown\n"
+        );
+        assert!(text.contains(&line), "{text}");
+        assert!(text.contains("candidates-omitted 6\n"), "{text}");
+        for private in ["0x", "\\", "/", "ThreadId"] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_candidate_not_submitted_is_unknown_there() {
+        let t = trails();
+        watched_one(&t, 1);
+        let mut c = one(&t, 1);
+        c.thread = None;
+        let line = candidate_line(&c);
+        assert!(line.contains("frame unknown submission unknown list-in-submission unknown"), "{line}");
+        assert!(line.contains("title-queue unknown host-queue unknown record-thread unknown submit-thread unknown"), "{line}");
+    }
 }

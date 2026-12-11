@@ -256,6 +256,18 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Around a host submission of a title queue of `kind` (none: not known),
+/// for the pass recorder: the queues its lists go to. One that is not `late`
+/// runs on the graphics host queue, whatever the title's (`Host::submit`).
+#[cfg(feature = "diagnostics")]
+fn submitting(kind: Option<u32>, late: bool) -> crate::passrec::Submitting {
+    let host = match kind {
+        Some(kind) if late => crate::queues::for_kind(kind),
+        _ => crate::queues::GRAPHICS,
+    };
+    crate::passrec::Submitting::to(kind, host)
+}
+
 // Queues wait for fences, and a list is cut into host lists at its waits
 // for memory values (`crate::list::cut`): a queue runs a submission part by
 // part ([`submit_cut`]), standing at each wait until the value is in
@@ -317,12 +329,16 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        #[cfg(feature = "diagnostics")]
+        let _queue = submitting(Some(queue(this).kind), true);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        let _queue = submitting(Some(queue(this).kind), false);
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -472,6 +488,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
+                            #[cfg(feature = "diagnostics")]
+                            let _queue = submitting(Some(kind), true);
                             host.execute_late(lists, order, crate::queues::for_kind(kind), after);
                         } else {
                             let _ = after;
@@ -480,6 +498,9 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
+                                        #[cfg(feature = "diagnostics")]
+                                        // SAFETY: a live queue, as above.
+                                        let _queue = submitting(Some(unsafe { (*(q as *const Queue)).kind }), false);
                                         host.execute(&runs);
                                         true
                                     }
@@ -805,6 +826,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        let _queue = submitting(None, false);
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
