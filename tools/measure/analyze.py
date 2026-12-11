@@ -233,7 +233,28 @@ def _windows_ram_bytes() -> int | None:
     return None
 
 
-def _gpu_info() -> tuple[str | None, str | None]:
+# Every adapter Windows lists, as UTF-8 JSON: the console's own code page would mangle some names.
+_CIM_GPU_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }; "
+    "ConvertTo-Json -Compress -InputObject @(Get-CimInstance -ClassName Win32_VideoController "
+    "-OperationTimeoutSec 5 | Select-Object -Property Name, DriverVersion)"
+)
+
+
+def _gpu_pair(name, driver) -> tuple[str, str] | None:
+    """One adapter's name and driver, or None unless one source gave both."""
+    if not isinstance(name, str) or not isinstance(driver, str):
+        return None
+    name, driver = name.strip(), driver.strip()
+    # nvidia-smi writes what it cannot read as "[N/A]" or "[Unknown Error]".
+    if not name or not driver or name.startswith("[") or driver.startswith("["):
+        return None
+    return name, driver
+
+
+def _nvidia_gpus() -> list[tuple[str, str] | None]:
+    """One item for each adapter nvidia-smi lists, None for an incomplete one."""
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
@@ -243,13 +264,47 @@ def _gpu_info() -> tuple[str | None, str | None]:
             check=False,
         )
         if proc.returncode == 0:
-            line = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
-            if "," in line:
-                name, driver = [part.strip() for part in line.split(",", 1)]
-                return name or None, driver or None
-    except (OSError, subprocess.SubprocessError, IndexError):
+            # A line with no comma is a warning, not an adapter.
+            return [_gpu_pair(*line.split(",", 1)) for line in proc.stdout.splitlines() if "," in line]
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
         pass
-    return None, None
+    return []
+
+
+def _cim_gpu() -> tuple[str, str] | None:
+    """The PC's only adapter, as Windows names it; None when there are several."""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _CIM_GPU_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        adapters = json.loads(proc.stdout.decode("utf-8-sig"))
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return None
+    if isinstance(adapters, dict):
+        # ConvertTo-Json can unwrap an array of one.
+        adapters = [adapters]
+    # Nothing here says which of several adapters drew the title, so none is picked: not the first, the active
+    # or the known vendor's, and not the only complete one.
+    if not isinstance(adapters, list) or len(adapters) != 1 or not isinstance(adapters[0], dict):
+        return None
+    return _gpu_pair(adapters[0].get("Name"), adapters[0].get("DriverVersion"))
+
+
+def _gpu_info() -> tuple[str | None, str | None]:
+    """The GPU's name and driver, both from one source, or (None, None)."""
+    gpus = _nvidia_gpus()
+    if gpus and gpus[0] is not None and all(gpu == gpus[0] for gpu in gpus):
+        return gpus[0]
+    if len(gpus) > 1:
+        # Different NVIDIA adapters are already too many to choose from.
+        return None, None
+    return _cim_gpu() or (None, None)
 
 
 def _cpu_name() -> str | None:
@@ -272,8 +327,10 @@ def _cpu_name() -> str | None:
     return platform.processor() or None
 
 
-def host_info() -> dict:
-    gpu, driver = _gpu_info()
+def host_info(gpu: str | None = None, driver: str | None = None) -> dict:
+    """Describe this PC; a ``gpu`` and ``driver`` given together replace the discovered pair."""
+    if gpu is None or driver is None:
+        gpu, driver = _gpu_info()
     windows_build = None
     try:
         windows_build = platform.version()
@@ -639,6 +696,7 @@ def build_report(
     settings_path: Path | None,
     options_path: Path | None,
     csv_seconds: float | None = None,
+    host_gpu: tuple[str, ...] = (),
 ) -> dict:
     tag = summary.get("tag") if isinstance(summary.get("tag"), str) else summary_path.name.replace(".summary.json", "")
     larp_value = summary.get("larp")
@@ -684,7 +742,7 @@ def build_report(
         "status": status,
         "exit_code": EXIT_FOR_STATUS[status],
         "identity": identity,
-        "host": host_info(),
+        "host": host_info(*host_gpu),
         "capture": {
             "valid": summary.get("valid") is True,
             "reason": _text_or_none(summary.get("reason")),
@@ -863,7 +921,17 @@ def _run(argv: list[str]) -> int:
     parser.add_argument("--save", help="optional save file to hash")
     parser.add_argument("--settings", help="optional settings.ini to hash")
     parser.add_argument("--options", help="optional options.ini to hash")
+    parser.add_argument("--host-gpu", metavar="NAME", help="this PC's GPU, in place of the discovered one; needs --host-driver")
+    parser.add_argument("--host-driver", metavar="VERSION", help="that GPU's driver version; needs --host-gpu")
     args = parser.parse_args(argv)
+
+    host_gpu: tuple[str, ...] = ()
+    if args.host_gpu is not None or args.host_driver is not None:
+        if args.host_gpu is None or args.host_driver is None:
+            parser.error("--host-gpu and --host-driver must be given together")
+        host_gpu = (args.host_gpu.strip(), args.host_driver.strip())
+        if not all(host_gpu):
+            parser.error("--host-gpu and --host-driver must not be blank")
 
     summary_path = Path(args.summary)
     csv_path = Path(args.csv) if args.csv else _sibling(summary_path, ".presentmon.csv")
@@ -954,6 +1022,7 @@ def _run(argv: list[str]) -> int:
         settings_path=Path(args.settings) if args.settings else None,
         options_path=Path(args.options) if args.options else None,
         csv_seconds=csv_seconds,
+        host_gpu=host_gpu,
     )
 
     try:
