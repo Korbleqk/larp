@@ -39,7 +39,7 @@ Upstream `larpcity/larp` remains the compatibility-layer reference. Native-fork 
 | `NAT-002` | Claude B | Merged (PR #6) | Redacted, reproducible A/B comparison tooling | Performance acceptance |
 | `NAT-003` | Claude A | Merged (PR #11) | Clean-room RAGE architecture atlas with evidence grading | `NAT-004` candidate preflight |
 | `NAT-004` | Claude A | Ready after issue #12 activation | Tested diagnostic recorder for exact candidate invocations, queue/thread context and immediate neighbors | Authorized target capture and candidate go/no-go |
-| `NAT-005` | Claude B | Review (PR #10) | Cross-vendor GPU/driver identity without adapter guessing | Comparable non-NVIDIA evidence |
+| `NAT-005` | Claude B | Merged (PR #10) | Cross-vendor GPU/driver identity without adapter guessing | Comparable non-NVIDIA evidence |
 | `NAT-006` | Unassigned | Blocked | First bounded native render-pass implementation after complete preflight | First native A/B result |
 
 `NAT-004` is a code-instrumentation task, not another research phase. It reuses the existing diagnostic recorder and adds no runtime switch or native rendering path. After its integration, one authorized target capture and the existing GPU-cost triage will determine whether further observation is justified. `NAT-006` remains blocked until the exact invocation, ABI, resources/bindings, formats, synchronization, fallback and cost gates in the accepted atlas are all satisfied.
