@@ -29,7 +29,7 @@ These figures describe the reference project's own matching process. They are no
 - `streaming/fiDeviceDirectStorage.cpp` and `.h`, and `streaming/PostLoad.h`: request/completion and post-load questions; no exact-target behavior or physical heap claim.
 - Public directory pages under `renderer/` and `streaming/`: candidate subsystem names only.
 
-Paths above are relative to the pinned repository root where shortened to a subsystem prefix. No source excerpt or generated layout is reproduced.
+Here and in the atlas, paths shortened to a `renderer/`, `streaming/` or `system/` prefix are relative to `src/americas/src/sub_story/game/` in the pinned repository. No source excerpt or generated layout is reproduced.
 
 ## Redacted observations
 

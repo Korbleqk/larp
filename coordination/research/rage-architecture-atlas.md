@@ -135,7 +135,7 @@ The first native slice follows [ADR-0001](../adr/0001-native-vertical-slices.md)
 - **Target build / evidence:** target build unknown; no target claim. Reference review: [RAGE-EVIDENCE-001](rage-atlas-evidence/RAGE-EVIDENCE-001.md).
 - **Confidence:** `hypothesis`
 - **Unknowns:** request granularity, completion signal, cancellation, destination ownership, decompression path and relation to rendering.
-- **Invalidation test:** if the selected pass consumes only already-resident inputs and has no observed streaming dependency, a streaming integration hypothesis is disproved for this slice.
+- **Invalidation test:** if requests on the exact target complete synchronously within the issuing call, the separate-phase hypothesis is disproved. If the selected pass consumes only already-resident inputs and has no observed streaming dependency, a streaming integration hypothesis is disproved for this slice.
 - **Native-PC implication:** consume an explicit readiness contract at the pass boundary; do not block on or redesign streaming in the first pass.
 - **Performance relevance:** are input-ready stalls visible during the pass, or are they unrelated to its translation cost? Unmeasured.
 
