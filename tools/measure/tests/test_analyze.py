@@ -916,18 +916,22 @@ class GpuIdentityTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
 
+    @contextlib.contextmanager
     def commands(self, nvidia, video):
         """Replace subprocess.run: ``nvidia`` and ``video`` (the CIM query) are each output, (exit code, output), or an exception."""
         self.calls = []
 
         def run(argv, **kwargs):
+            if argv[0] not in ("nvidia-smi", "powershell"):
+                # This replaces it for every module: platform may run `ver`.
+                raise self.NO_COMMAND
             # Bounded, and never through a shell.
             self.assertIsInstance(argv, list)
             self.assertFalse(kwargs.get("shell"))
             self.assertGreater(kwargs["timeout"], 0)
             if argv[0] == "nvidia-smi":
                 name, answer = "nvidia-smi", nvidia
-            elif argv[0] == "powershell" and "Win32_VideoController" in argv[-1]:
+            elif "Win32_VideoController" in argv[-1]:
                 self.assertIn("-NonInteractive", argv)
                 self.assertIn("-NoProfile", argv)
                 self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
@@ -940,11 +944,27 @@ class GpuIdentityTests(unittest.TestCase):
             code, output = answer if isinstance(answer, tuple) else (0, answer)
             return mock.Mock(returncode=code, stdout=output)
 
-        return mock.patch.object(analyze.subprocess, "run", run)
+        with mock.patch.object(analyze.subprocess, "run", run), \
+                mock.patch.object(analyze.platform, "platform", lambda: "Test OS"), \
+                mock.patch.object(analyze.platform, "version", lambda: "10.0.0"):
+            yield
 
     def discover(self, nvidia, video=NO_COMMAND):
         with self.commands(nvidia, video):
             return analyze._gpu_info()
+
+    def test_the_mock_leaves_the_platform_module_working(self):
+        # With WMI failing, platform asks the `ver` shell command: the mock must look like a missing program
+        # to it, as platform catches nothing else and the whole report would be lost.
+        with self.commands(smi(NVIDIA), cim(AMD)):
+            with self.assertRaises(FileNotFoundError):
+                subprocess.check_output("ver", shell=True)
+        self.assertEqual(self.calls, [])
+
+    def test_reports_do_not_query_the_machine(self):
+        with mock.patch.object(analyze.platform, "uname", side_effect=AssertionError("a real query")):
+            _, report = self.run_report(nvidia=smi(NVIDIA))
+        self.assertEqual(report["host"]["os"], "Test OS")
 
     # -- nvidia-smi ------------------------------------------------------------
 
@@ -1071,7 +1091,7 @@ class GpuIdentityTests(unittest.TestCase):
     # -- the overrides and the report ------------------------------------------------
 
     def run_report(self, *args, nvidia=NO_COMMAND, video=NO_COMMAND, hostname="TESTHOST"):
-        """A whole run on this machine's host_info; return (exit code, report)."""
+        """A whole run through the real host_info; return (exit code, report)."""
         paths = support.write_run(self.dir)
         with self.commands(nvidia, video), \
                 mock.patch.object(analyze, "_cpu_name", lambda: "Test CPU"), \
