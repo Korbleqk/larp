@@ -4474,7 +4474,13 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, kind, what, || self.record_views(p, compute), targets, depth)
+        // The one the host list has: `p`, or its quad mask variant.
+        let bound = |p: &&HostPipeline| p.pso.as_raw() as usize == self.host_pipeline;
+        let runs = Some(p).filter(bound).or_else(|| {
+            self.quad_mask?;
+            crate::pipeline::quad_pipeline(self.pipeline as This).filter(bound)
+        });
+        crate::passrec::before(list, p, runs, kind, what, || self.record_views(p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records

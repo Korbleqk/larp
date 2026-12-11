@@ -60,10 +60,27 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Held,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+}
+
+/// A shader's container and, in a diagnostics build, all of the BLAKE3 the
+/// table knows it by; nothing for a stage of the layer's own.
+#[derive(Default)]
+struct Held {
+    bytes: Vec<u8>,
+    #[cfg(feature = "diagnostics")]
+    digest: Option<blake3::Hash>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.bytes
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -109,7 +126,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Held {
+                    bytes: bytes.to_vec(),
+                    #[cfg(feature = "diagnostics")]
+                    digest: Some(full),
+                },
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -138,6 +159,13 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// All of the BLAKE3 of its container, as computed when it was first
+    /// seen; none for a stage of the layer's own ([`quad_mask_stage`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn digest(&self) -> Option<blake3::Hash> {
+        self.container.digest
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -168,7 +196,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -387,7 +415,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: Held::default(),
         translated,
         quad: OnceLock::new(),
     }))
@@ -1097,6 +1125,41 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod digest_tests {
+    use super::{Held, Shader, shader, shader_hashed};
+    use std::sync::{Arc, OnceLock};
+
+    #[test]
+    fn a_shader_keeps_all_of_the_hash_its_name_begins() {
+        let bytes = b"digest_tests: a container";
+        let s = shader("pixel", bytes);
+        assert_eq!(s.digest(), Some(blake3::hash(bytes)));
+        let digest = s.digest().unwrap().to_hex();
+        assert_eq!((digest.len(), &digest[..16]), (64, s.hash.as_str()));
+        assert!(Arc::ptr_eq(&s, &shader("pixel", bytes)));
+    }
+
+    #[test]
+    fn the_hash_computed_before_is_the_one_kept() {
+        // Not these bytes' own: they are not hashed again.
+        let before = blake3::hash(b"digest_tests: hashed before");
+        assert_eq!(shader_hashed("pixel", b"digest_tests: other bytes", before).digest(), Some(before));
+    }
+
+    #[test]
+    fn a_stage_of_the_layers_own_has_none() {
+        let s = Shader {
+            stage: "pixel",
+            hash: "0011223344556677-quad-mask".to_owned(),
+            container: Held::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        };
+        assert_eq!(s.digest(), None);
+    }
 }
 
 #[cfg(test)]

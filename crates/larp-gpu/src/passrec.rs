@@ -198,19 +198,39 @@ pub fn on() -> bool {
     config().is_some()
 }
 
-/// The stages of `p`: each one's name and its program's hash, as much of it
-/// as a pipeline keeps (16 hex digits).
-fn stages(p: &HostPipeline) -> impl Iterator<Item = (&str, &str)> {
-    p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str()))
+/// A stage of a pipeline as a candidate's line names it.
+struct StageId<'a> {
+    stage: &'a str,
+    /// What `LARP_RECORD` and the other lines know its program by (16 hex
+    /// digits), and all of it; a stage the layer made has no program.
+    short: &'a str,
+    digest: Option<blake3::Hash>,
+    /// Of a quad mask variant: the program's, or the stage the layer gave it.
+    quad: bool,
 }
 
-fn programs<'a>(stages: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    stages.map(|(stage, hash)| format!("{stage}:{hash}")).collect::<Vec<_>>().join(",")
+fn stage_ids(p: &HostPipeline) -> impl Iterator<Item = StageId<'_>> {
+    p.stages.iter().map(|s| {
+        let digest = s.shader.digest();
+        let quad = s.quad || (p.quad_stage && digest.is_none());
+        StageId { stage: s.shader.stage, short: &s.shader.hash, digest, quad }
+    })
+}
+
+/// The stages' names and full digests.
+fn identity<'a>(stages: impl Iterator<Item = StageId<'a>>) -> String {
+    stages
+        .map(|s| {
+            let digest = s.digest.map_or_else(|| "unknown".to_owned(), |d| d.to_hex().to_string());
+            format!("{}:{digest}{}", s.stage, if s.quad { "+quad-mask" } else { "" })
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The stages that are watched.
-fn matching<'a>(watch: &[Watch], stages: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    programs(stages.filter(|(_, hash)| watch.iter().any(|w| w.matches(hash))))
+fn matching<'a>(watch: &[Watch], stages: impl Iterator<Item = StageId<'a>>) -> String {
+    identity(stages.filter(|s| watch.iter().any(|w| w.matches(s.short))))
 }
 
 /// The watched entry a stage of `p` matches first, and whether any entry it
@@ -219,9 +239,9 @@ fn watched(p: &HostPipeline) -> Option<(usize, bool)> {
     let c = config()?;
     let mut found = None;
     let mut textures = false;
-    for (_, hash) in stages(p) {
+    for s in &p.stages {
         for (i, w) in c.watch.iter().enumerate() {
-            if w.matches(hash) {
+            if w.matches(&s.shader.hash) {
                 found.get_or_insert(i);
                 textures |= w.textures;
             }
@@ -481,8 +501,8 @@ impl Drop for Submitting {
     }
 }
 
-/// A command the recorder hears of: its kind, and its pipeline's stage
-/// hashes if it has any.
+/// A command the recorder hears of: its kind, and its pipeline's stages
+/// ([`identity`]) if it has any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Command {
     kind: &'static str,
@@ -645,7 +665,7 @@ fn candidate_line(c: &Candidate) -> String {
     let (previous, next) = (c.previous.as_ref(), c.next.as_ref());
     format!(
         "candidate {} exec {} frame {} submission {} list-in-submission {} list {} recorded-at-frame {} command {} matched {} \
-         program {} digest-256 {UNKNOWN} title-queue {title} host-queue {} record-thread {} submit-thread {} previous {} \
+         program {} title-queue {title} host-queue {} record-thread {} submit-thread {} previous {} \
          previous-program {} next {} next-program {} unhooked-between {UNKNOWN}",
         c.ordinal,
         c.exec,
@@ -898,9 +918,13 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
 /// `what`: the command and its counts as recorded), with the views its
 /// tables name (`views`), its render targets and its depth target (and
 /// whether it writes it). Records what it reads; [`after`] what it wrote.
+/// `runs`: the pipeline it runs with, `p` or its quad mask variant; none if
+/// that is not known.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before(
     list: &HostList,
     p: &HostPipeline,
+    runs: Option<&HostPipeline>,
     kind: &'static str,
     what: impl FnOnce() -> String,
     views: impl FnOnce() -> Vec<Named>,
@@ -911,14 +935,13 @@ pub(crate) fn before(
     let found = watched(p);
     let record_frame = crate::queue::presented() + 1;
     let list_id = list.id();
-    let program = programs(stages(p));
     let toggle = TOGGLE.load(Relaxed);
     // Every command, watched or not: it is the neighbour of the one before
     // and after it.
     let id = if found.is_some() { NEXT.fetch_add(1, Relaxed) } else { 0 };
-    let selected = found.map(|_| Selected { exec: id, matched: matching(&c.watch, stages(p)), toggle });
-    let known = (!program.is_empty()).then(|| program.clone());
-    note(Some(c), &TRAILS, list_id, record_frame, Command { kind, program: known }, selected);
+    let selected = found.map(|_| Selected { exec: id, matched: matching(&c.watch, stage_ids(p)), toggle });
+    let program = runs.map(|p| identity(stage_ids(p))).filter(|i| !i.is_empty());
+    note(Some(c), &TRAILS, list_id, record_frame, Command { kind, program }, selected);
     let (entry, textures) = found?;
     add(at::WATCHED, 1);
     let full = {
@@ -934,6 +957,7 @@ pub(crate) fn before(
         f.1 += 1;
         f.1 <= c.first
     };
+    let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
     let mut exec = Exec {
         id,
         program,
@@ -1912,9 +1936,10 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
         );
         let _ = writeln!(
             t,
-            "# candidate <ordinal>: one execution of a watched program. matched: its watched stages; program: its pipeline's stage \
-             hashes as the layer keeps them (the first 16 hex digits of 64; no identity of the pipeline's state); threads: names \
-             of this run, no system's; previous, next: the nearest draw, dispatch or clear by the title in the same host list; \
+            "# candidate <ordinal>: one execution of a watched program. matched: its watched stages; program: the stages it runs \
+             with (<stage>:<BLAKE3 of the program, 64 hex digits, the first 16 those of the exec lines>; +quad-mask: of the \
+             layer's quad mask variant; unknown: a stage the layer made, no program's; no identity of the pipeline's state); \
+             threads: names of this run, no system's; previous, next: the nearest draw, dispatch or clear by the title in the same host list; \
              whether another command (a copy, a barrier, ...) lies between is not heard; candidates-omitted <count>: past a \
              bound, or on lists never submitted"
         );
@@ -2407,8 +2432,8 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    const VS: &str = "vs:00112233445566aa";
-    const CS: &str = "cs:89abcdef01234567";
+    const VS: &str = "vertex:00112233445566aa00112233445566aa00112233445566aa00112233445566aa";
+    const CS: &str = "compute:89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
     fn config() -> Config {
         Config {
@@ -2507,11 +2532,11 @@ mod tests {
     #[test]
     fn neighbours_are_the_commands_around_it_in_its_list() {
         let t = trails();
-        plain(&t, 1, "indexed", "vs:1111111111111111");
+        plain(&t, 1, "indexed", "vertex:unknown");
         plain(&t, 1, "draw", VS);
         watched_one(&t, 1);
         plain(&t, 1, "clear", "");
-        plain(&t, 1, "draw", "vs:2222222222222222");
+        plain(&t, 1, "draw", "vertex:unknown");
         let c = one(&t, 1);
         assert_eq!(c.previous, Some(command("draw", VS)));
         // A command with no program is said, its program is not known.
@@ -2551,12 +2576,33 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_hash_is_kept_for_a_prefix_and_every_stage() {
+    fn every_stage_is_named_by_its_full_digest() {
+        let full = "89abcdef01234567000102030405060708090a0b0c0d0e0f1011121314151617";
+        let other = "00112233445566aa000102030405060708090a0b0c0d0e0f1011121314151617";
+        let of = |hex: &str| Some(blake3::Hash::from_hex(hex).unwrap());
+        let stages = || {
+            [
+                StageId { stage: "vertex", short: &other[..16], digest: of(other), quad: false },
+                StageId { stage: "pixel", short: &full[..16], digest: of(full), quad: false },
+            ]
+            .into_iter()
+        };
+        // Found by the eight digits `LARP_RECORD` gives, named by all 64.
         let watch = config().watch;
-        let stages = [("vs", "00112233445566aa"), ("ps", "89ABCDEF01234567")];
-        assert_eq!(matching(&watch, stages.into_iter()), "ps:89ABCDEF01234567");
-        assert_eq!(programs(stages.into_iter()), "vs:00112233445566aa,ps:89ABCDEF01234567");
-        assert_eq!(matching(&watch, [("vs", "89abcde")].into_iter()), "");
+        assert_eq!(matching(&watch, stages()), format!("pixel:{full}"));
+        assert_eq!(identity(stages()), format!("vertex:{other},pixel:{full}"));
+        assert_eq!(matching(&watch, stages().take(1)), "");
+    }
+
+    #[test]
+    fn a_quad_mask_variant_is_told_from_its_program() {
+        let full = "89abcdef01234567000102030405060708090a0b0c0d0e0f1011121314151617";
+        let digest = Some(blake3::Hash::from_hex(full).unwrap());
+        let variant = StageId { stage: "pixel", short: &full[..16], digest, quad: true };
+        assert_eq!(identity(std::iter::once(variant)), format!("pixel:{full}+quad-mask"));
+        // The stage the layer gives a pipeline that has none is no program's.
+        let made = StageId { stage: "pixel", short: "0011223344556677-quad-mask", digest: None, quad: true };
+        assert_eq!(identity(std::iter::once(made)), "pixel:unknown+quad-mask");
     }
 
     #[test]
@@ -2640,7 +2686,7 @@ mod tests {
         let text = index_text(&[f], "", "", None, &[]);
         let line = format!(
             "candidate 3 exec 7 frame 9 submission 40 list-in-submission 2 list 5 recorded-at-frame 1 command dispatch matched {CS} \
-             program {CS} digest-256 unknown title-queue compute host-queue compute record-thread t1 submit-thread t4 previous draw \
+             program {CS} title-queue compute host-queue compute record-thread t1 submit-thread t4 previous draw \
              previous-program {VS} next unknown next-program unknown unhooked-between unknown\n"
         );
         assert!(text.contains(&line), "{text}");
